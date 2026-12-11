@@ -359,16 +359,17 @@ def refresh_dxf_references(job_id):
     return dict(counts)
 
 
-def repair_dxf_profiles(job_id):
-    """Rebuild unconfirmed DXF contours that had topology warnings during extraction."""
+def repair_dxf_profiles(job_id, refresh_curves=False):
+    """Rebuild unconfirmed DXF contours from the retained upload."""
     import shutil
     import stat
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
-    from app.extraction import _dimension_from_geometry, extract_drawing
+    from app.extraction import VECTOR_CURVE_REVIEW, _dimension_from_geometry, extract_drawing
 
-    topology_flags = ("Tiny endpoint gaps", "Open or invalid boundary", "Multiple separate closed outlines")
+    topology_flags = ("Tiny endpoint gaps", "Open or invalid boundary", "Multiple separate closed outlines",
+                      "Could not flatten a ", VECTOR_CURVE_REVIEW)
     repaired = 0
     with SessionLocal.begin() as db:
         job = db.get(Job, job_id)
@@ -380,8 +381,9 @@ def repair_dxf_profiles(job_id):
             path = Path(directory) / "profile.dxf"
             for drawing in drawings:
                 flags = drawing.review_flags or []
+                has_topology_warning = any(flag.startswith(topology_flags[1:]) for flag in flags)
                 if (drawing.archive_index is None or not drawing.geometry
-                        or not any(flag.startswith(topology_flags[1:]) for flag in flags)):
+                        or not (refresh_curves or has_topology_warning)):
                     continue
                 member = members[drawing.archive_index]
                 if stat.S_ISLNK(member.external_attr >> 16) or member.file_size > 64 * 1024 * 1024:
@@ -390,6 +392,11 @@ def repair_dxf_profiles(job_id):
                     shutil.copyfileobj(source, target)
                 extracted = extract_drawing(path, drawing.source_name, "dxf")
                 if not extracted["geometry"]:
+                    continue
+                has_curve_data = any(part.get("contour_paths") for part in extracted["geometry"])
+                if refresh_curves and not (has_topology_warning or has_curve_data or VECTOR_CURVE_REVIEW in extracted["review_flags"]):
+                    continue
+                if extracted["geometry"] == drawing.geometry:
                     continue
                 drawing.geometry = extracted["geometry"]
                 drawing.geometry_fingerprint = extracted["geometry_fingerprint"]
@@ -418,12 +425,13 @@ if __name__ == "__main__":
     parser.add_argument("--exclusions-only", action="store_true")
     parser.add_argument("--references-only", action="store_true")
     parser.add_argument("--repair-dxf-profiles", action="store_true")
+    parser.add_argument("--refresh-dxf-curves", action="store_true")
     args = parser.parse_args()
-    if args.repair_dxf_profiles:
+    if args.repair_dxf_profiles or args.refresh_dxf_curves:
         from app.db import lock_storage
 
         with lock_storage():
-            print(repair_dxf_profiles(args.job_id))
+            print(repair_dxf_profiles(args.job_id, refresh_curves=args.refresh_dxf_curves))
     elif args.references_only:
         print(refresh_dxf_references(args.job_id))
     else:
