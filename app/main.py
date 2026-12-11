@@ -34,7 +34,7 @@ from app.processing import (
 
 logging.basicConfig(level=logging.INFO)
 STATIC_DIR = Path(__file__).parent / "static"
-LAYOUT_VERSION = 2
+LAYOUT_VERSION = 3
 
 
 @asynccontextmanager
@@ -240,7 +240,7 @@ def _nest_by_material_group(records, config):
     layouts = []
     total_area = 0.0
     component_area = 0.0
-    for material, thickness, group_records in groups.values():
+    for material, thickness, group_records in sorted(groups.values(), key=lambda group: (group[1], group[0].casefold())):
         group_config = {**config, "material": material, "thickness_mm": thickness, "all_groups": False}
         group_layouts, group_excluded, group_summary = nest_parts(group_records, group_config)
         for layout in group_layouts:
@@ -722,7 +722,7 @@ def latest_nesting(job_id: str, db: Session = Depends(get_db)):
     if run.status != "complete":
         raise HTTPException(status_code=409, detail="Drawing data changed after the last nest; generate a fresh layout.")
     if run.config.get("layout_version") != LAYOUT_VERSION:
-        raise HTTPException(status_code=409, detail="Generate production sheets to update this job to one part per sheet.")
+        raise HTTPException(status_code=409, detail="Generate production sheets to pack components together by stock thickness and material.")
     return {"id": run.id, "status": run.status, "layouts": run.layouts, "summary": run.summary, "config": run.config}
 
 
