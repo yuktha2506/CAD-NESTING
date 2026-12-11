@@ -1,0 +1,430 @@
+import logging
+import re
+import zipfile
+from collections import defaultdict
+from pathlib import PurePosixPath
+
+import pymupdf
+
+from app.db import SessionLocal
+from app.dxf_reference import reference_material, scale_from_reference_page
+from app.models import Drawing, Job, NestingRun
+from app.nesting_exclusions import MANUAL_REASON, blocking_flags, drawing_exclusion, non_sheet_reason
+
+
+logger = logging.getLogger(__name__)
+PLATE = re.compile(r"(?<![\w./-])(\d+(?:[.,]\d+)?)\s*MM[ _-]*(?:PLATE|PLT|SHEET|SHT)\b", re.I)
+PLATE_LABEL = re.compile(r"\b(?:PLATE|PLT|SHEET|SHT)\s+(\d+(?:[.,]\d+)?)\s*MM\b", re.I)
+SECTION = re.compile(r"(?<![\w./-])(?:\d+(?:[.,]\d+)?\s*[X×]\s*){1,2}(\d+(?:[.,]\d+)?)\s*(?:MM)?[ _-]*(?:SHS|RHS|CHS|HFS|BOX)\b", re.I)
+SECTION_STOCK_FLAG = "Box or tube stock is excluded from flat-sheet nesting."
+ASSEMBLY_REFERENCE_FLAG = "Assembly PDF contains a bill of materials and is used as a reference."
+THICKNESS_SOURCE = "Stock thickness read from "
+LEGACY_THICKNESS_SOURCE = "Plate thickness read from "
+PART = re.compile(r"[A-Z0-9]+(?:[-.][A-Z0-9]+)+", re.I)
+BOM_PART = re.compile(r"(?=[A-Z0-9._-]*\d)[A-Z0-9][A-Z0-9._-]{3,}", re.I)
+REVISION = re.compile(r"[-_ ]+REV(?:ISION)?[-_ ]*([A-Z0-9]+)$", re.I)
+FORMAT = re.compile(r"[-_ ]+(?:DXF|PDF)(?=[-_ ]+REV|$)", re.I)
+
+
+def drawing_identity(name):
+    stem = FORMAT.sub("", PurePosixPath(name.replace("\\", "/")).stem).upper()
+    revision = REVISION.search(stem)
+    return (stem[:revision.start()], revision[1]) if revision else (stem, None)
+
+
+def drawing_folder(name):
+    return PurePosixPath(name.replace("\\", "/")).parent.as_posix().casefold()
+
+
+def _word_rows(words):
+    rows = []
+    for word in sorted(words, key=lambda item: (item[1], item[0])):
+        if not rows or word[1] - rows[-1][0][1] > 1.6:
+            rows.append([])
+        rows[-1].append(word)
+    return [sorted(row, key=lambda item: item[0]) for row in rows]
+
+
+def _stock_sizes(text):
+    sizes = set()
+    for values, form in ((PLATE.findall(text) + PLATE_LABEL.findall(text), "plate"), (SECTION.findall(text), "section")):
+        for value in values:
+            thickness = float(value.replace(",", "."))
+            if thickness > 0:
+                sizes.add((thickness, form))
+    return sizes
+
+
+def _title_stock(words, page_height):
+    materials = [word for word in words if word[4].upper().strip(".:") == "MATERIAL" and word[1] > page_height * .65]
+    for label in sorted(materials, key=lambda word: word[0]):
+        specs = [word[0] for word in materials if word[0] > label[2] and abs(word[1] - label[1]) < 3]
+        if not specs:
+            continue
+        right = min(specs)
+        cell = [word for word in words if label[0] - 2 <= word[0] < right and label[1] < word[1] < label[3] + 9]
+        sizes = _stock_sizes(" ".join(word[4] for word in sorted(cell, key=lambda word: word[0])))
+        if sizes:
+            return sizes
+    return set()
+
+
+def _title_exclusion(words, page_height):
+    labels = [word for word in words
+              if word[4].upper().strip(".:") == "DESCRIPTION" and word[1] > page_height * .65]
+    for label in labels:
+        cell = [word for word in words if word[0] >= label[0] - 3
+                and label[1] + 2 < word[1] <= label[3] + 14]
+        for row in _word_rows(cell):
+            description = " ".join(word[4] for word in row)
+            reason = non_sheet_reason(description)
+            if reason:
+                return description, reason
+    return None
+
+
+def _pdf_metadata(archive, entry):
+    if entry.file_size > 64 * 1024 * 1024:
+        return set(), set(), set(), None
+    bom = set()
+    excluded_parts = set()
+    thickness = set()
+    title_exclusion = None
+    with pymupdf.open(stream=archive.read(entry), filetype="pdf") as document:
+        for page in document:
+            words = page.get_text("words")
+            if not words:
+                continue
+            if title_exclusion is None:
+                title_exclusion = _title_exclusion(words, page.rect.height)
+            tokens = {word[4].upper().strip(".:") for word in words}
+            if not {"ITEM", "INDEX"} & tokens or not {"QTY", "QUANTITY"} & tokens:
+                thickness.update(_title_stock(words, page.rect.height))
+                continue
+            headers = []
+            for row in _word_rows(words):
+                labels = {word[4].upper().strip(".:"): word for word in row}
+                qty_header = labels.get("QTY") or labels.get("QUANTITY")
+                item_header = labels.get("ITEM") or labels.get("INDEX")
+                part_header = labels.get("PART")
+                if qty_header and item_header and part_header:
+                    headers.append((item_header, part_header, qty_header, labels.get("REV"), labels.get("MATERIAL"),
+                                    labels.get("DESCRIPTION"), labels.get("MASS")))
+                    continue
+                for item, part, qty, revision, material, description, mass in headers:
+                    part_words = [word for word in row if abs(word[0] - part[0]) < 36
+                                  and BOM_PART.fullmatch(word[4])]
+                    item_words = [word for word in row if item[0] - 5 <= (word[0] + word[2]) / 2 <= item[2] + 6
+                                  and word[4].isdigit()]
+                    qty_words = [word for word in row if qty[0] - 4 <= (word[0] + word[2]) / 2 <= qty[2] + 4
+                                 and word[4].isdigit()]
+                    if len(part_words) != 1 or len(item_words) != 1 or len(qty_words) != 1:
+                        continue
+                    rev = next((word[4].upper() for word in row if revision
+                                and revision[0] - 4 <= (word[0] + word[2]) / 2 <= revision[2] + 4
+                                and word[4].isalnum()), None)
+                    stock = " ".join(word[4] for word in row if material and
+                                     material[0] - 52 <= word[0] <= material[2] + 25)
+                    sizes = _stock_sizes(stock)
+                    part_word = part_words[0]
+                    part_name = part_word[4].upper()
+                    bom.add((part_name, rev, int(qty_words[0][4]),
+                             next(iter(sizes)) if len(sizes) == 1 else None))
+                    if description:
+                        end = min((column[0] for column in (qty, material, revision, mass)
+                                   if column and column[0] > description[0]), default=page.rect.width)
+                        text = " ".join(word[4] for word in row if part_word[2] <= word[0] < end)
+                        reason = non_sheet_reason(text)
+                        if reason:
+                            excluded_parts.add((part_name, rev, text, reason))
+    # An assembly's title block and its component rows describe different items.
+    return bom, thickness if not bom else set(), excluded_parts, title_exclusion
+
+
+def _collect_metadata(archive_path):
+    parts = defaultdict(list)
+    stock = defaultdict(list)
+    exclusions = defaultdict(list)
+    assembly_pdfs = set()
+    with zipfile.ZipFile(archive_path) as archive:
+        for entry in archive.infolist():
+            if not entry.filename.lower().endswith(".pdf"):
+                continue
+            name = entry.filename.replace("\\", "/")
+            try:
+                bom, sizes, excluded_parts, title_exclusion = _pdf_metadata(archive, entry)
+            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+                logger.warning("Could not read drawing metadata from %s: %s", name, exc)
+                continue
+            for part, revision, quantity, thickness in bom:
+                parts[part].append((name, revision, quantity, thickness))
+            if bom:
+                assembly_pdfs.add(name.casefold())
+            if len(sizes) == 1:
+                stock[drawing_identity(name)].append((name, next(iter(sizes))))
+            for part, revision, description, reason in excluded_parts:
+                exclusions[part].append((revision, name, description, reason))
+            if title_exclusion:
+                part, revision = drawing_identity(name)
+                exclusions[part].append((revision, name, *title_exclusion))
+    return parts, stock, exclusions, assembly_pdfs
+
+
+def _exclusion_for(source_name, exclusions):
+    part, revision = drawing_identity(source_name)
+    matches = [row for row in exclusions.get(part, []) if revision is None or row[0] is None or row[0] == revision]
+    if matches:
+        folder = drawing_folder(source_name)
+        _, _, description, reason = min(matches, key=lambda row: (
+            row[1].casefold() != source_name.casefold(), drawing_folder(row[1]) != folder, row[1], row[2],
+        ))
+        return description, reason
+    return None, None
+
+
+def _values_for(name, parts, stock):
+    part, revision = drawing_identity(name)
+    rows = [row for row in parts.get(part, []) if revision is None or row[1] is None or row[1] == revision]
+    folder = drawing_folder(name)
+    local = [row for row in rows if drawing_folder(row[0]) == folder]
+    assembly = PurePosixPath(folder).name.upper()
+    parent = [row for row in local if drawing_identity(row[0])[0] == assembly]
+    rows = parent or local or rows
+    qty_values = {row[2] for row in rows if row[2] > 0}
+    bom_sources = {drawing_identity(row[0])[0] for row in rows}
+    qty = next(iter(qty_values)) if len(qty_values) == len(bom_sources) == 1 else None
+    title_rows = stock.get((part, revision), [])
+    own_title = [row for row in title_rows if row[0].casefold() == name.casefold()]
+    local_title = [row for row in title_rows if drawing_folder(row[0]) == folder]
+    sources = own_title or local_title or title_rows or [(row[0], row[3]) for row in rows if row[3] is not None]
+    sizes = {row[1] for row in sources}
+    size = next(iter(sizes)) if len(sizes) == 1 else None
+    notes = {}
+    if qty is not None:
+        notes["quantity"] = (qty, min(row[0] for row in rows if row[2] == qty))
+    if size:
+        notes["thickness_mm"] = (size[0], min(row[0] for row in sources))
+        if size[1] == "section":
+            notes["stock_form"] = ("section", notes["thickness_mm"][1])
+    return part, notes
+
+
+def refresh_job_metadata(job_id, recheck_before=None, exclusions_only=False):
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        if not job or not job.archive_path:
+            return {}
+        archive_path = job.archive_path
+    parts, stock, exclusions, assembly_pdfs = _collect_metadata(archive_path)
+    counts = defaultdict(int)
+    with SessionLocal.begin() as db:
+        drawings = db.query(Drawing).filter(Drawing.job_id == job_id, Drawing.status.in_(("processed", "review")))
+        for drawing in drawings:
+            flags = list(drawing.review_flags or [])
+            if drawing.source_name.casefold() in assembly_pdfs and ASSEMBLY_REFERENCE_FLAG not in flags:
+                flags.append(ASSEMBLY_REFERENCE_FLAG)
+                drawing.review_flags = flags[:]
+                counts["assembly_references"] += 1
+            description, sourced_reason = _exclusion_for(drawing.source_name, exclusions)
+            reason = sourced_reason or drawing_exclusion(drawing.source_name, drawing.component_name, flags)
+            if reason and reason not in flags:
+                flags.append(reason)
+                drawing.review_flags = flags[:]
+                counts["nesting_exclusions"] += 1
+                if not drawing.component_name and description:
+                    drawing.component_name = description[:255]
+            if exclusions_only:
+                continue
+            part, values = _values_for(drawing.source_name, parts, stock)
+            if not drawing.part_number and PART.fullmatch(part):
+                drawing.part_number = part
+                counts["part_number"] += 1
+            section = values.pop("stock_form", None)
+            auto_thickness = any(flag.startswith((THICKNESS_SOURCE, LEGACY_THICKNESS_SOURCE)) for flag in flags)
+            recheck = recheck_before and drawing.updated_at and drawing.updated_at.isoformat() <= recheck_before
+            if recheck and auto_thickness and not drawing.review_confirmed:
+                if "thickness_mm" not in values or drawing.thickness_mm != values["thickness_mm"][0]:
+                    drawing.thickness_mm = None
+                    flags = [flag for flag in flags if not flag.startswith((THICKNESS_SOURCE, LEGACY_THICKNESS_SOURCE))]
+                    counts["thickness_rechecked"] += 1
+            if section and SECTION_STOCK_FLAG not in flags:
+                flags.append(SECTION_STOCK_FLAG)
+                counts["sections"] += 1
+            for field, (value, source) in values.items():
+                if getattr(drawing, field) is None:
+                    setattr(drawing, field, value)
+                    prefix = "Quantity per assembly read from " if field == "quantity" else THICKNESS_SOURCE
+                    flags.append(f"{prefix}{PurePosixPath(source).name}.")
+                    counts[field] += 1
+            if flags != (drawing.review_flags or []):
+                drawing.review_flags = flags
+                drawing.review_confirmed = False
+                drawing.status = "review" if blocking_flags(flags) else "processed"
+        if any(counts.get(key) for key in (
+            "thickness_mm", "quantity", "thickness_rechecked", "sections", "nesting_exclusions", "assembly_references",
+        )):
+            db.query(NestingRun).filter(NestingRun.job_id == job_id, NestingRun.status == "complete").update(
+                {"status": "stale"}, synchronize_session=False,
+            )
+    if not exclusions_only:
+        counts.update(refresh_dxf_references(job_id))
+    return dict(counts)
+
+
+def refresh_dxf_references(job_id):
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        if not job or not job.archive_path:
+            return {}
+        archive_path = job.archive_path
+        drawings = db.query(Drawing).filter(
+            Drawing.job_id == job_id, Drawing.status.in_(("processed", "review")),
+        ).all()
+        references = defaultdict(list)
+        for drawing in drawings:
+            if drawing.extension == "pdf" and drawing.archive_index is not None:
+                key = (drawing_folder(drawing.source_name), drawing_identity(drawing.source_name))
+                references[key].append(drawing)
+
+    results = {}
+    with zipfile.ZipFile(archive_path) as archive:
+        members = archive.infolist()
+        for drawing in drawings:
+            if (drawing.extension != "dxf" or not drawing.geometry
+                    or SECTION_STOCK_FLAG in (drawing.review_flags or [])
+                    or drawing_exclusion(drawing.source_name, drawing.component_name, drawing.review_flags)):
+                continue
+            key = (drawing_folder(drawing.source_name), drawing_identity(drawing.source_name))
+            matches = references.get(key, [])
+            if len(matches) != 1:
+                continue
+            pdf = matches[0]
+            source = PurePosixPath(pdf.source_name).name
+            reason = drawing_exclusion(pdf.source_name, pdf.component_name, pdf.review_flags)
+            if reason and reason != MANUAL_REASON:
+                results[drawing.id] = (source, None, None, reason)
+                continue
+            if drawing.material and drawing.scale_mm_per_unit is not None:
+                continue
+            try:
+                member = members[pdf.archive_index]
+                if member.file_size > 64 * 1024 * 1024:
+                    continue
+                materials, scales = set(), set()
+                measure = drawing.scale_mm_per_unit is None and len(drawing.geometry) == 1
+                with pymupdf.open(stream=archive.read(member), filetype="pdf") as document:
+                    for page in document:
+                        words = page.get_text("words")
+                        if not words:
+                            continue
+                        material = reference_material(words, page.rect.height)
+                        if material:
+                            materials.add(material)
+                        scale = scale_from_reference_page(page, words, drawing.geometry) if measure else None
+                        if scale:
+                            scales.add(scale)
+                results[drawing.id] = (
+                    source,
+                    materials.pop() if len(materials) == 1 else None,
+                    scales.pop() if len(scales) == 1 else None,
+                    None,
+                )
+            except (IndexError, OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+                logger.warning("Could not verify DXF measurements against %s: %s", pdf.source_name, exc)
+
+    counts = defaultdict(int)
+    with SessionLocal.begin() as db:
+        for drawing_id, (source, material, scale, reason) in results.items():
+            drawing = db.get(Drawing, drawing_id)
+            if not drawing:
+                continue
+            notes = list(drawing.review_flags or [])
+            if reason and reason not in notes:
+                notes.append(reason)
+                counts["reference_exclusion"] += 1
+            if not drawing.material and material:
+                drawing.material = material
+                notes.append(f"Info: Material specification read from {source}.")
+                counts["reference_material"] += 1
+            if drawing.scale_mm_per_unit is None and scale:
+                drawing.scale_mm_per_unit, drawing.length_mm, drawing.width_mm = scale
+                notes.append(f"Info: DXF scale verified against two dimension lines in {source}.")
+                counts["reference_scale"] += 1
+            if notes != (drawing.review_flags or []):
+                drawing.review_flags = notes
+        if counts:
+            db.query(NestingRun).filter(NestingRun.job_id == job_id, NestingRun.status == "complete").update(
+                {"status": "stale"}, synchronize_session=False,
+            )
+    return dict(counts)
+
+
+def repair_dxf_profiles(job_id):
+    """Rebuild unconfirmed DXF contours that had topology warnings during extraction."""
+    import shutil
+    import stat
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from app.extraction import _dimension_from_geometry, extract_drawing
+
+    topology_flags = ("Tiny endpoint gaps", "Open or invalid boundary", "Multiple separate closed outlines")
+    repaired = 0
+    with SessionLocal.begin() as db:
+        job = db.get(Job, job_id)
+        if not job or not job.archive_path or job.status in ("queued", "processing"):
+            raise ValueError("A finished job with its original ZIP is required.")
+        drawings = db.query(Drawing).filter_by(job_id=job_id, extension="dxf", review_confirmed=False)
+        with zipfile.ZipFile(job.archive_path) as archive, TemporaryDirectory() as directory:
+            members = archive.infolist()
+            path = Path(directory) / "profile.dxf"
+            for drawing in drawings:
+                flags = drawing.review_flags or []
+                if (drawing.archive_index is None or not drawing.geometry
+                        or not any(flag.startswith(topology_flags[1:]) for flag in flags)):
+                    continue
+                member = members[drawing.archive_index]
+                if stat.S_ISLNK(member.external_attr >> 16) or member.file_size > 64 * 1024 * 1024:
+                    continue
+                with archive.open(member) as source, path.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+                extracted = extract_drawing(path, drawing.source_name, "dxf")
+                if not extracted["geometry"]:
+                    continue
+                drawing.geometry = extracted["geometry"]
+                drawing.geometry_fingerprint = extracted["geometry_fingerprint"]
+                drawing.preview_svg = extracted["preview_svg"]
+                drawing.review_flags = [flag for flag in flags if not flag.startswith(topology_flags)] + [
+                    flag for flag in extracted["review_flags"] if not flag.startswith("DXF drawing units")
+                ]
+                if drawing.scale_mm_per_unit is not None:
+                    length, width = _dimension_from_geometry(drawing.geometry)
+                    drawing.length_mm = length * drawing.scale_mm_per_unit
+                    drawing.width_mm = width * drawing.scale_mm_per_unit
+                repaired += 1
+        if repaired:
+            db.query(NestingRun).filter_by(job_id=job_id, status="complete").update(
+                {"status": "stale"}, synchronize_session=False,
+            )
+    return {"profiles_rechecked": repaired, **refresh_dxf_references(job_id)}
+
+
+if __name__ == "__main__":
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser()
+    parser.add_argument("job_id")
+    parser.add_argument("recheck_before", nargs="?")
+    parser.add_argument("--exclusions-only", action="store_true")
+    parser.add_argument("--references-only", action="store_true")
+    parser.add_argument("--repair-dxf-profiles", action="store_true")
+    args = parser.parse_args()
+    if args.repair_dxf_profiles:
+        from app.db import lock_storage
+
+        with lock_storage():
+            print(repair_dxf_profiles(args.job_id))
+    elif args.references_only:
+        print(refresh_dxf_references(args.job_id))
+    else:
+        print(refresh_job_metadata(args.job_id, args.recheck_before, args.exclusions_only))
