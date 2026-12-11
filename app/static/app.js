@@ -330,20 +330,32 @@ async function runNesting(event) {
   const jobId = state.jobId;
   const planning = event.submitter?.id === "nest-preview-button";
   if (planning) {
-    const inputs = ["sheet_length_mm", "sheet_width_mm", "spacing_mm", "preview_dxf_scale"];
+    const inputs = ["sheet_length_mm", "sheet_width_mm", "spacing_mm", "kerf_mm", "sheet_margin_mm", "preview_dxf_scale"];
     for (const field of inputs) {
       if (!event.currentTarget.elements[field].reportValidity()) return;
     }
   }
   const form = new FormData($("#nest-form"));
   const rotations = [...document.querySelectorAll('input[name="rotation"]:checked')].map((input) => Number(input.value));
+  rotations.push(...String(form.get("additional_angles")).split(/[,\s]+/).filter(Boolean).map(Number));
+  const stockSizes = String(form.get("alternative_sizes")).split(/[,\n]+/).map((value) => value.trim()).filter(Boolean);
+  const alternatives = stockSizes.map((value) => value.match(/^(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)$/i));
+  if (alternatives.some((size) => !size) || !rotations.length || rotations.some((angle) => !Number.isFinite(angle))) {
+    showNotice($("#nest-notice"), "Enter numeric rotation angles and stock sizes in length × width format.", "error");
+    return;
+  }
   const config = {
     sheet_length_mm: Number(form.get("sheet_length_mm")),
     sheet_width_mm: Number(form.get("sheet_width_mm")),
     material: form.get("material") ? String(form.get("material")).trim() : null,
     thickness_mm: form.get("thickness_mm") ? Number(form.get("thickness_mm")) : null,
     spacing_mm: Number(form.get("spacing_mm")),
+    kerf_mm: Number(form.get("kerf_mm")),
+    sheet_margin_mm: Number(form.get("sheet_margin_mm")),
     rotations,
+    alternative_stock_sizes: alternatives.map((size) => ({
+      sheet_length_mm: Number(size[1]), sheet_width_mm: Number(size[2]),
+    })),
     all_groups: $("#all-groups").checked,
     planning_preview: planning,
     preview_dxf_scale: planning ? Number(form.get("preview_dxf_scale")) : null,
@@ -395,7 +407,11 @@ async function loadLatestNesting(jobId) {
   }
 }
 
-function svgPath(geometry, sheetWidth) {
+function svgPath(geometry, sheetWidth, contourPaths) {
+  if (contourPaths?.length) {
+    return contourPaths.map((path) => path.map(([kind, ...coords]) =>
+      `${kind} ${coords.map((value, index) => index % 2 ? sheetWidth - value : value).join(" ")}`).join(" ") + " Z").join(" ");
+  }
   return geometry.map((polygon) => [polygon.outer, ...(polygon.holes || [])].map((ring) => {
     if (!ring.length) return "";
     const first = `M ${ring[0][0]} ${sheetWidth - ring[0][1]}`;
@@ -419,6 +435,28 @@ function partBounds(geometry) {
 const areaLabel = (value) => `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} mm²`;
 const scrapLabel = (value) => `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })}%`;
 
+function renderNestedParts(layout) {
+  const grouped = new Map();
+  for (const part of layout.parts) {
+    const key = part.drawing_id || part.part_number;
+    if (!grouped.has(key)) grouped.set(key, { part, quantity: 0 });
+    grouped.get(key).quantity++;
+  }
+  const parts = [...grouped.values()].sort((a, b) =>
+    String(a.part.part_number).localeCompare(String(b.part.part_number)));
+  $("#nested-part-rows").innerHTML = parts.map(({ part, quantity }) => {
+    const [left, bottom, right, top] = partBounds(part.geometry);
+    const width = right - left;
+    const height = top - bottom;
+    const pad = Math.max(width, height) * .08;
+    const label = escapeHtml(part.part_number || part.component_name || "Part");
+    const view = width > 0 && height > 0
+      ? `<svg class="nested-part-view" viewBox="${left - pad} ${-top - pad} ${width + 2 * pad} ${height + 2 * pad}" role="img" aria-label="Outline of ${label}"><path class="part-shape" d="${svgPath(part.geometry, 0, part.contour_paths)}" fill-rule="evenodd"></path></svg>`
+      : "—";
+    return `<tr><td>${view}</td><th scope="row">${label}</th><td>${escapeHtml(layout.thickness_mm)}</td><td>${quantity}</td></tr>`;
+  }).join("");
+}
+
 function renderSheet(resetView = true) {
   const run = state.run;
   const layout = run.layouts.find((item) => item.sheet_number === state.selectedSheet);
@@ -427,15 +465,20 @@ function renderSheet(resetView = true) {
   const length = layout.sheet_length_mm;
   const width = layout.sheet_width_mm;
   if (resetView) fitSheet();
-  svg.innerHTML = `<rect class="sheet-outline" x="0" y="0" width="${length}" height="${width}"></rect>` + layout.parts.map((part) => {
-    const path = svgPath(part.geometry, width);
+  const margin = (layout.sheet_margin_mm || 0) + (layout.kerf_mm || 0) / 2;
+  const boundary = margin > 0
+    ? `<rect class="cutting-boundary" x="${margin}" y="${margin}" width="${length - 2 * margin}" height="${width - 2 * margin}"></rect>` : "";
+  svg.innerHTML = `<rect class="sheet-outline" x="0" y="0" width="${length}" height="${width}"></rect>` + boundary + layout.parts.map((part) => {
+    const path = svgPath(part.geometry, width, part.contour_paths);
     const [minX, minY, maxX, maxY] = partBounds(part.geometry);
     const x = (minX + maxX) / 2;
     const y = width - (minY + maxY) / 2;
     const label = escapeHtml(part.part_number || part.component_name || "Part");
     const text = maxX - minX >= label.length * 5 && maxY - minY >= 12
       ? `<text class="part-label" x="${x}" y="${y}">${label}</text>` : "";
-    return `<g class="part-group" data-instance="${escapeHtml(part.instance_id)}" data-x="${part.x_mm}" data-y="${part.y_mm}"><title>${label}</title><path class="part-shape" d="${path}" fill-rule="evenodd"></path>${text}</g>`;
+    const dimensions = part.original_length_mm && part.original_width_mm
+      ? ` · ${Number(part.original_length_mm).toFixed(2)} × ${Number(part.original_width_mm).toFixed(2)} mm · ${part.rotation}°` : "";
+    return `<g class="part-group" data-instance="${escapeHtml(part.instance_id)}" data-x="${part.x_mm}" data-y="${part.y_mm}"><title>${label}${dimensions}</title><path class="part-shape" d="${path}" fill-rule="evenodd"></path>${text}</g>`;
   }).join("");
   $("#utilization-value").textContent = `${layout.utilization_percent}%`;
   $("#utilization-fill").style.width = `${Math.min(100, layout.utilization_percent)}%`;
@@ -444,6 +487,7 @@ function renderSheet(resetView = true) {
   $("#sheet-area").textContent = areaLabel(layout.component_area_mm2 ?? sheetArea - layout.unused_area_mm2);
   $("#sheet-waste").textContent = areaLabel(layout.unused_area_mm2);
   $("#sheet-scrap").textContent = scrapLabel(layout.scrap_percent ?? layout.unused_area_mm2 / sheetArea * 100);
+  renderNestedParts(layout);
 }
 
 function renderNesting() {
@@ -462,9 +506,13 @@ function renderNesting() {
   $("#summary-waste").textContent = areaLabel(summary.unused_area_mm2);
   $("#summary-scrap").textContent = scrapLabel(summary.scrap_percent ?? 100 - summary.utilization_percent);
   $("#sheet-select").innerHTML = result.layouts.map((layout) =>
-    `<option value="${layout.sheet_number}">Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)}</option>`).join("");
+    `<option value="${layout.sheet_number}">Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)} · ${layout.sheet_length_mm} × ${layout.sheet_width_mm}</option>`).join("");
   $("#sheet-select").value = String(state.selectedSheet);
-  if (!planning) $("#download-all").href = `/api/jobs/${state.jobId}/nesting/${result.id}/pdf`;
+  if (!planning) {
+    const exportBase = `/api/jobs/${state.jobId}/nesting/${result.id}`;
+    $("#download-all").href = `${exportBase}/pdf`;
+    $("#download-excel").href = `${exportBase}/xlsx`;
+  }
   $("#sheet-downloads").innerHTML = planning ? "" : result.layouts.map((layout) =>
     `<a href="/api/jobs/${state.jobId}/nesting/${result.id}/sheets/${layout.sheet_number}/pdf" download><strong>Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)}</strong><span>${layout.placed_count} parts · ${layout.utilization_percent}% utilized</span><b>↓</b></a>`).join("");
   renderExclusions($("#excluded-list"), summary.excluded || []);
