@@ -444,11 +444,6 @@ function renderSheet(resetView = true) {
   $("#sheet-area").textContent = areaLabel(layout.component_area_mm2 ?? sheetArea - layout.unused_area_mm2);
   $("#sheet-waste").textContent = areaLabel(layout.unused_area_mm2);
   $("#sheet-scrap").textContent = scrapLabel(layout.scrap_percent ?? layout.unused_area_mm2 / sheetArea * 100);
-  const partSheets = run.layouts.filter((sheet) => sheet.drawing_id === layout.drawing_id);
-  $("#part-scrap-row").classList.toggle("hidden", partSheets.length < 2);
-  const partStock = partSheets.reduce((total, sheet) => total + sheet.sheet_length_mm * sheet.sheet_width_mm, 0);
-  const partUnused = partSheets.reduce((total, sheet) => total + sheet.unused_area_mm2, 0);
-  $("#part-scrap").textContent = scrapLabel(partUnused / partStock * 100);
 }
 
 function renderNesting() {
@@ -467,11 +462,11 @@ function renderNesting() {
   $("#summary-waste").textContent = areaLabel(summary.unused_area_mm2);
   $("#summary-scrap").textContent = scrapLabel(summary.scrap_percent ?? 100 - summary.utilization_percent);
   $("#sheet-select").innerHTML = result.layouts.map((layout) =>
-    `<option value="${layout.sheet_number}">Sheet ${layout.sheet_number} · ${escapeHtml(layout.part_number)} · ${escapeHtml(layout.thickness_mm)} mm</option>`).join("");
+    `<option value="${layout.sheet_number}">Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)}</option>`).join("");
   $("#sheet-select").value = String(state.selectedSheet);
   if (!planning) $("#download-all").href = `/api/jobs/${state.jobId}/nesting/${result.id}/pdf`;
   $("#sheet-downloads").innerHTML = planning ? "" : result.layouts.map((layout) =>
-    `<a href="/api/jobs/${state.jobId}/nesting/${result.id}/sheets/${layout.sheet_number}/pdf" download><strong>Sheet ${layout.sheet_number} · ${escapeHtml(layout.part_number)}</strong><span>${layout.placed_count} parts · ${layout.utilization_percent}% utilized</span><b>↓</b></a>`).join("");
+    `<a href="/api/jobs/${state.jobId}/nesting/${result.id}/sheets/${layout.sheet_number}/pdf" download><strong>Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)}</strong><span>${layout.placed_count} parts · ${layout.utilization_percent}% utilized</span><b>↓</b></a>`).join("");
   renderExclusions($("#excluded-list"), summary.excluded || []);
   const references = summary.references || [];
   $("#references").classList.toggle("hidden", !references.length);
