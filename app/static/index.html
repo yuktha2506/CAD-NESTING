@@ -98,7 +98,9 @@
           <div class="config-grid">
             <label>Sheet length (mm)<input name="sheet_length_mm" type="number" min="1" max="100000" step="any" value="3000" required></label>
             <label>Sheet width (mm)<input name="sheet_width_mm" type="number" min="1" max="100000" step="any" value="1500" required></label>
-            <label>Part spacing (mm)<input name="spacing_mm" type="number" min="0" max="1000" step="any" value="5" required></label>
+            <label>Part clearance (mm)<input name="spacing_mm" type="number" min="0" max="1000" step="any" value="5" required></label>
+            <label>Cutting kerf (mm)<input name="kerf_mm" type="number" min="0" max="100" step="any" value="0" required></label>
+            <label>Sheet edge margin (mm)<input name="sheet_margin_mm" type="number" min="0" max="10000" step="any" value="0" required></label>
           </div>
           <details class="nest-options">
             <summary>Material and rotation options</summary>
@@ -112,7 +114,9 @@
               <label class="check-label"><input type="checkbox" name="rotation" value="90" checked>90°</label>
               <label class="check-label"><input type="checkbox" name="rotation" value="180" checked>180°</label>
               <label class="check-label"><input type="checkbox" name="rotation" value="270" checked>270°</label>
+              <label class="extra-option">Additional angles (°)<input name="additional_angles" type="text" placeholder="30, 45, 60"></label>
             </fieldset>
+            <label class="extra-option">Alternative stock sizes (mm)<input name="alternative_sizes" type="text" placeholder="2500 × 1250, 1500 × 1000"></label>
           </details>
           <div class="nest-actions">
             <button class="button button-primary" id="nest-button" type="submit" disabled>Generate production sheets</button>
@@ -169,12 +173,24 @@
             <p class="drag-help">Drag a part to adjust its position. Layout validation prevents overlap and preserves required spacing.</p>
           </aside>
         </div>
+        <section class="nested-parts" aria-labelledby="nested-parts-title">
+          <h3 id="nested-parts-title">Parts on this sheet</h3>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th scope="col">Drawing view</th><th scope="col">Part number</th><th scope="col">Thickness (mm)</th><th scope="col">Quantity on sheet</th></tr></thead>
+              <tbody id="nested-part-rows"></tbody>
+            </table>
+          </div>
+        </section>
       </section>
 
       <section class="panel export-panel hidden" id="exports">
         <div class="section-heading">
-          <div><h2>Download PDFs</h2><p class="section-description">Print at actual size for 1:1 outlines.</p></div>
-          <a class="button button-primary" id="download-all" href="#" download>Download all sheets</a>
+          <div><h2>Download nesting</h2><p class="section-description">Print the PDF at actual size for 1:1 outlines.</p></div>
+          <div class="export-actions">
+            <a class="button button-primary" id="download-excel" href="#" download>Download Excel</a>
+            <a class="button button-secondary" id="download-all" href="#" download>Download merged PDF</a>
+          </div>
         </div>
         <div class="sheet-downloads" id="sheet-downloads"></div>
       </section>
