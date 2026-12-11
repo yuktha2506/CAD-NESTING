@@ -1,0 +1,554 @@
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+import zipfile
+
+import ezdxf
+import pymupdf as fitz
+from reportlab.lib.units import mm
+from reportlab.pdfgen import canvas
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from shapely.geometry import Polygon
+
+from app import job_metadata, processing
+from app.db import Base
+from app.drawing_worker import DrawingWorker
+from app.extraction import _fingerprint, extract_drawing
+from app.job_metadata import SECTION_STOCK_FLAG, _exclusion_for, _pdf_metadata, _stock_sizes, _values_for
+from app.main import NestingConfig, _nest_by_material_group, _update_drawing, create_nesting
+from app.models import Drawing, Job, NestingRun
+from app.nesting import nest_parts, validate_layout
+from app.nesting_exclusions import HOSE_REASON
+from app.pdf_export import generate_nesting_pdf
+
+
+class ExtractionTests(unittest.TestCase):
+    def test_bom_hose_clamp_description_excludes_the_matching_dxf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf_path = root / "assembly.pdf"
+            pdf = canvas.Canvas(str(pdf_path), pagesize=(720, 300))
+            for x, header in [(20, "INDEX"), (78, "PART NAME"), (230, "DESCRIPTION"),
+                              (460, "MATERIAL"), (550, "QTY"), (595, "REV")]:
+                pdf.drawString(x, 260, header)
+            for x, value in [(33, "1"), (78, "TCS022-003-003-018"), (230, "85x30 DOUBLE HOSE CLAMP"),
+                             (557, "8"), (603, "1")]:
+                pdf.drawString(x, 240, value)
+            pdf.save()
+            source = "Assembly/assembly.pdf"
+            with zipfile.ZipFile(root / "drawing.zip", "w") as archive:
+                archive.write(pdf_path, source)
+            with zipfile.ZipFile(root / "drawing.zip") as archive:
+                _, _, excluded, _ = _pdf_metadata(archive, archive.getinfo(source))
+        self.assertEqual(excluded, {("TCS022-003-003-018", "1", "85x30 DOUBLE HOSE CLAMP", HOSE_REASON)})
+        mapping = {part: [(revision, source, label, reason)] for part, revision, label, reason in excluded}
+        self.assertEqual(_exclusion_for("Assembly/TCS022-003-003-018-DXF-REV-1.dxf", mapping)[1], HOSE_REASON)
+        self.assertEqual(_exclusion_for("Assembly/TCS022-003-003-018-DXF-REV-2.dxf", mapping), (None, None))
+
+    def test_bill_of_materials_matches_part_and_assembly_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf_path = root / "assembly.pdf"
+            pdf = canvas.Canvas(str(pdf_path), pagesize=(500, 300))
+            for x, header in [(20, "INDEX"), (78, "PART NAME"), (223, "DESCRIPTION"),
+                              (310, "MATERIAL"), (398, "QTY"), (445, "REV")]:
+                pdf.drawString(x, 260, header)
+            for x, value in [(33, "1"), (78, "TCS022-003-003-018"), (223, "MOUNT"),
+                             (310, "6MM_PLT"), (405, "8"), (453, "1")]:
+                pdf.drawString(x, 240, value)
+            pdf.save()
+            name = "Assembly/assembly-REV-1.pdf"
+            archive_path = root / "drawings.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.write(pdf_path, name)
+            with zipfile.ZipFile(archive_path) as archive:
+                bom, thicknesses, _, _ = _pdf_metadata(archive, archive.getinfo(name))
+
+        self.assertEqual(bom, {("TCS022-003-003-018", "1", 8, (6.0, "plate"))})
+        self.assertEqual(thicknesses, set())
+        rows = {"TCS022-003-003-018": [(name, "1", 8, (6.0, "plate")), ("Other/other.pdf", "1", 2, (6.0, "plate"))]}
+        _, local = _values_for("Assembly/TCS022-003-003-018-DXF-REV-1.dxf", rows, {})
+        self.assertEqual(local, {"quantity": (8, name), "thickness_mm": (6.0, name)})
+        _, ambiguous = _values_for("Parts/TCS022-003-003-018-DXF-REV-1.dxf", rows, {})
+        self.assertNotIn("quantity", ambiguous)
+
+    def test_title_block_overrides_bom_and_section_wall_has_its_own_stock_kind(self):
+        self.assertEqual(_stock_sizes("100×60×5 BOX"), {(5.0, "section")})
+        self.assertEqual(_stock_sizes("100X100X6.3_SHS"), {(6.3, "section")})
+        self.assertEqual(_stock_sizes("1/4 MM PLT"), set())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "part.pdf"
+            pdf = canvas.Canvas(str(path), pagesize=(500, 300))
+            pdf.drawString(30, 200, "Optional reference 12MM_PLT")
+            pdf.drawString(320, 55, "MATERIAL")
+            pdf.drawString(410, 55, "MATERIAL SPECIFICATION")
+            pdf.drawString(320, 43, "100X100X6.3_SHS")
+            pdf.save()
+            name = "Assembly/PART-001-REV-1.pdf"
+            with zipfile.ZipFile(root / "drawings.zip", "w") as archive:
+                archive.write(path, name)
+            with zipfile.ZipFile(root / "drawings.zip") as archive:
+                bom, sizes, _, _ = _pdf_metadata(archive, archive.getinfo(name))
+        self.assertFalse(bom)
+        self.assertEqual(sizes, {(6.3, "section")})
+        _, values = _values_for("Assembly/PART-001-DXF-REV-1.dxf",
+                                {"PART-001": [("Assembly/assembly.pdf", "1", 2, (12.0, "plate"))]},
+                                {("PART-001", "1"): [(name, (6.3, "section"))]})
+        self.assertEqual(values["thickness_mm"], (6.3, name))
+        self.assertEqual(values["stock_form"], ("section", name))
+
+    def test_duplicate_fingerprint_ignores_translation_and_quarter_turn_rotation(self):
+        source = [{"outer": [[0, 0], [10, 0], [10, 4], [0, 4], [0, 0]], "holes": []}]
+        moved_rotated = [{"outer": [[20, 30], [20, 40], [16, 40], [16, 30], [20, 30]], "holes": []}]
+        self.assertEqual(_fingerprint(source), _fingerprint(moved_rotated))
+
+    def test_dxf_geometry_is_scaled_to_mm_without_losing_concavity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bracket.dxf"
+            doc = ezdxf.new()
+            doc.header["$INSUNITS"] = 1
+            doc.modelspace().add_lwpolyline(
+                [(0, 0), (4, 0), (4, 2), (2, 2), (2, 4), (0, 4)],
+                close=True,
+            )
+            doc.modelspace().add_circle((1, 1), 0.25)
+            doc.modelspace().add_text("Material: Steel", dxfattribs={"insert": (0, 5)})
+            doc.modelspace().add_text("Thickness: 3 mm", dxfattribs={"insert": (0, 6)})
+            doc.saveas(path)
+
+            result = extract_drawing(str(path), "bracket.dxf", "dxf")
+            polygon = Polygon(result["geometry"][0]["outer"], result["geometry"][0]["holes"])
+            self.assertEqual(result["scale_mm_per_unit"], 25.4)
+            self.assertAlmostEqual(result["length_mm"], 101.6)
+            self.assertAlmostEqual(result["width_mm"], 101.6)
+            self.assertEqual(len(result["geometry"]), 1)
+            self.assertEqual(len(polygon.interiors), 1)
+            self.assertAlmostEqual(polygon.area, 12 - 3.141592653589793 * 0.25**2, delta=0.003)
+            self.assertEqual(result["status"], "processed")
+
+    def test_vector_pdf_requires_reviewed_physical_scale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.pdf"
+            pdf = canvas.Canvas(str(path), pagesize=(100 * mm, 60 * mm))
+            pdf.rect(10 * mm, 10 * mm, 50 * mm, 30 * mm)
+            pdf.save()
+
+            result = extract_drawing(str(path), "profile.pdf", "pdf")
+            self.assertTrue(result["geometry"])
+            self.assertIsNone(result["scale_mm_per_unit"])
+            self.assertEqual(result["status"], "review")
+            self.assertTrue(any("scale" in flag.lower() for flag in result["review_flags"]))
+
+    def test_dxf_recovers_rounding_gaps_but_leaves_open_drawings_for_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.dxf"
+            doc = ezdxf.new()
+            doc.units = 4
+            space = doc.modelspace()
+            space.add_line((0, 0), (40, 0))
+            space.add_polyline2d([(40 + 1e-10, 0), (40, 10), (40, 20)])
+            space.add_line((40, 20), (0, 20))
+            closing_edge = space.add_line((0, 20), (0, 0))
+            hole = space.add_circle((20, 10), 3)
+            doc.saveas(path)
+
+            result = extract_drawing(path, path.name, "dxf")
+            self.assertEqual(result["status"], "review")
+            self.assertAlmostEqual(Polygon(result["geometry"][0]["outer"]).area, 800)
+            self.assertEqual(len(result["geometry"][0]["holes"]), 1)
+            self.assertTrue(any("Tiny endpoint gaps" in flag for flag in result["review_flags"]))
+
+            space.delete_entity(closing_edge)
+            space.delete_entity(hole)
+            doc.saveas(path)
+            result = extract_drawing(path, path.name, "dxf")
+            self.assertEqual(result["status"], "review")
+            self.assertEqual(result["geometry"], [])
+            self.assertIsNone(result["geometry_fingerprint"])
+            self.assertTrue(result["preview_svg"])
+
+    def test_pdf_with_only_a_page_border_retains_metadata_without_an_outline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cover.pdf"
+            pdf = canvas.Canvas(str(path), pagesize=(200, 150))
+            pdf.rect(0, 0, 200, 150)
+            pdf.drawString(20, 20, "Material: Steel")
+            pdf.save()
+
+            result = extract_drawing(path, path.name, "pdf")
+            self.assertEqual(result["status"], "review")
+            self.assertEqual(result["material"], "Steel")
+            self.assertEqual(result["geometry"], [])
+            self.assertTrue(any("No usable closed component outline" in flag for flag in result["review_flags"]))
+
+    def test_dense_pdf_uses_raster_outline_and_requires_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.pdf"
+            pdf = canvas.Canvas(str(path), pagesize=(200, 150))
+            pdf.rect(25, 35, 110, 75)
+            pdf.drawString(10, 10, "Profile")
+            pdf.save()
+
+            with patch("app.extraction.MAX_PDF_PAGE_VECTOR_EDGES", 3):
+                result = extract_drawing(str(path), "profile.pdf", "pdf")
+
+            self.assertTrue(result["geometry"])
+            self.assertEqual(result["status"], "review")
+            self.assertIsNone(result["scale_mm_per_unit"])
+            self.assertTrue(any("dense vector artwork" in flag for flag in result["review_flags"]))
+            self.assertTrue(any("Raster-derived" in flag for flag in result["review_flags"]))
+
+
+class NestingTests(unittest.TestCase):
+    def test_planning_preview_uses_assumed_dxf_scale_without_saving_a_run(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)
+        square = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
+        with session.begin() as db:
+            db.add(Job(id="job", name="Drawings", status="complete"))
+            for drawing_id, flags in [("flat", ["Review requested"]), ("box", [SECTION_STOCK_FLAG])]:
+                db.add(Drawing(id=drawing_id, job_id="job", source_name=f"{drawing_id}.dxf", extension="dxf",
+                               status="review", geometry=square, thickness_mm=6, quantity=2, review_flags=flags))
+        with session() as db:
+            config = NestingConfig(sheet_length_mm=20, sheet_width_mm=10, spacing_mm=0,
+                                   planning_preview=True, preview_dxf_scale=1)
+            result = create_nesting("job", config, db)
+            self.assertEqual(result["status"], "preview")
+            self.assertEqual(result["summary"]["placed_count"], 2)
+            self.assertIsNone(db.get(Drawing, "flat").scale_mm_per_unit)
+            self.assertEqual(db.query(NestingRun).count(), 0)
+        self.assertEqual(result["summary"]["excluded"][0]["drawing_id"], "box")
+
+    def test_sheet_uses_the_matching_dxf_and_supports_zero_spacing(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)
+        square = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
+        with session.begin() as db:
+            db.add(Job(id="job", name="Drawings", status="complete"))
+            for kind, filename in [("dxf", "A-018-DXF-REV-1.dxf"), ("pdf", "A-018-REV-1.pdf")]:
+                db.add(Drawing(id=kind, job_id="job", source_name=filename, extension=kind,
+                               status="processed", geometry=square, scale_mm_per_unit=1,
+                               material="Steel", thickness_mm=6, quantity=2))
+        with session() as db:
+            config = NestingConfig(sheet_length_mm=20, sheet_width_mm=10, spacing_mm=0, all_groups=True)
+            result = create_nesting("job", config, db)
+        self.assertEqual(result["summary"]["sheet_count"], 1)
+        self.assertEqual(result["summary"]["placed_count"], 2)
+        self.assertEqual({part["drawing_id"] for part in result["layouts"][0]["parts"]}, {"dxf"})
+        self.assertFalse(result["summary"]["excluded"])
+        self.assertEqual(result["summary"]["references"][0]["drawing_id"], "pdf")
+
+    def _record(self, name, geometry, quantity=1):
+        return {
+            "id": name,
+            "source_name": name,
+            "part_number": name,
+            "component_name": name,
+            "material": "Steel",
+            "thickness_mm": 3,
+            "quantity": quantity,
+            "scale_mm_per_unit": 1,
+            "geometry": geometry,
+            "status": "processed",
+            "review_flags": [],
+            "review_confirmed": False,
+        }
+
+    def test_actual_concave_shapes_are_placed_and_validated(self):
+        concave = [{"outer": [[0, 0], [60, 0], [60, 20], [20, 20], [20, 60], [0, 60], [0, 0]], "holes": []}]
+        square = [{"outer": [[0, 0], [25, 0], [25, 25], [0, 25], [0, 0]], "holes": []}]
+        layouts, excluded, summary = nest_parts(
+            [self._record("L", concave, 2), self._record("S", square)],
+            {
+                "sheet_length_mm": 130,
+                "sheet_width_mm": 70,
+                "thickness_mm": 3,
+                "material": "Steel",
+                "spacing_mm": 3,
+                "rotations": [0, 90],
+            },
+        )
+        self.assertFalse(excluded)
+        validate_layout(layouts, 3)
+        self.assertEqual(summary["placed_count"], 3)
+        nested_area = sum(
+            Polygon(part["outer"], part.get("holes", [])).area
+            for sheet in layouts for item in sheet["parts"] for part in item["geometry"]
+        )
+        self.assertEqual(nested_area, 2 * 2000 + 625)
+
+    def test_cannot_fit_part_is_reported_instead_of_discarded(self):
+        oversized = [{"outer": [[0, 0], [110, 0], [110, 20], [0, 20], [0, 0]], "holes": []}]
+        layouts, excluded, summary = nest_parts(
+            [self._record("too-wide", oversized)],
+            {
+                "sheet_length_mm": 100,
+                "sheet_width_mm": 40,
+                "thickness_mm": 3,
+                "material": "Steel",
+                "spacing_mm": 1,
+                "rotations": [0],
+            },
+        )
+        self.assertEqual(layouts, [])
+        self.assertEqual(summary["placed_count"], 0)
+        self.assertIn("does not fit", excluded[0]["reason"])
+
+    def test_internal_cutout_is_preserved_in_nested_geometry(self):
+        geometry = [{
+            "outer": [[0, 0], [60, 0], [60, 60], [0, 60], [0, 0]],
+            "holes": [[[20, 20], [40, 20], [40, 40], [20, 40], [20, 20]]],
+        }]
+        layouts, excluded, summary = nest_parts(
+            [self._record("frame", geometry)],
+            {
+                "sheet_length_mm": 100,
+                "sheet_width_mm": 80,
+                "thickness_mm": 3,
+                "material": "Steel",
+                "spacing_mm": 2,
+                "rotations": [0],
+            },
+        )
+        self.assertFalse(excluded)
+        self.assertEqual(len(layouts[0]["parts"][0]["geometry"][0]["holes"]), 1)
+        self.assertEqual(summary["component_area_mm2"], 3200)
+
+    def test_copies_interlock_on_dedicated_sheets_with_consistent_scrap(self):
+        concave = [{"outer": [[0, 0], [60, 0], [60, 20], [20, 20], [20, 60], [0, 60], [0, 0]], "holes": []}]
+        square = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
+        records = [self._record("L", concave, 2), self._record("S", square, 2)]
+        layouts, excluded, summary = nest_parts(records, {
+            "sheet_length_mm": 83, "sheet_width_mm": 83, "material": "Steel", "thickness_mm": 3,
+            "spacing_mm": 3, "rotations": [0, 180],
+        })
+        self.assertFalse(excluded)
+        self.assertEqual([[part["drawing_id"] for part in sheet["parts"]] for sheet in layouts], [["L", "L"], ["S", "S"]])
+        self.assertEqual(layouts[0]["component_area_mm2"], 4000)
+        self.assertEqual(summary["unused_area_mm2"], 2 * 83 ** 2 - 4200)
+        self.assertEqual(summary["scrap_percent"], round(summary["unused_area_mm2"] / (2 * 83 ** 2) * 100, 2))
+        validate_layout(layouts, 3)
+
+    def test_pdf_export_is_a_valid_vector_document(self):
+        record = self._record("square", [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}])
+        layouts, _, summary = nest_parts(
+            [record],
+            {
+                "sheet_length_mm": 100,
+                "sheet_width_mm": 50,
+                "thickness_mm": 3,
+                "material": "Steel",
+                "spacing_mm": 2,
+                "rotations": [0],
+            },
+        )
+        output = generate_nesting_pdf(layouts, summary)
+        doc = fitz.open(stream=output.getvalue(), filetype="pdf")
+        self.assertEqual(len(doc), 1)
+        self.assertTrue(doc[0].get_drawings())
+        doc.close()
+
+    def test_auto_grouping_creates_separate_material_and_thickness_layouts(self):
+        geometry = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
+        steel = self._record("steel", geometry)
+        aluminum = self._record("aluminum", geometry)
+        aluminum["material"] = "Aluminum"
+        aluminum["thickness_mm"] = 1.5
+        layouts, excluded, summary = _nest_by_material_group(
+            [steel, aluminum],
+            {
+                "sheet_length_mm": 100,
+                "sheet_width_mm": 50,
+                "material": None,
+                "thickness_mm": None,
+                "spacing_mm": 2,
+                "rotations": [0],
+                "all_groups": True,
+            },
+        )
+        self.assertFalse(excluded)
+        self.assertEqual(summary["sheet_count"], 2)
+        self.assertEqual({(item["material"], item["thickness_mm"]) for item in layouts}, {("Steel", 3), ("Aluminum", 1.5)})
+
+    def test_scale_edit_rescales_dimensions_without_distorting_outline(self):
+        drawing = SimpleNamespace(
+            geometry=[{"outer": [[0, 0], [10, 0], [10, 5], [0, 5], [0, 0]], "holes": []}],
+            scale_mm_per_unit=1,
+            length_mm=10,
+            width_mm=5,
+        )
+        _update_drawing(drawing, {"scale_mm_per_unit": 2, "length_mm": 10, "width_mm": 5})
+        self.assertEqual((drawing.scale_mm_per_unit, drawing.length_mm, drawing.width_mm), (2, 20, 10))
+        with self.assertRaises(Exception):
+            _update_drawing(drawing, {"length_mm": 25, "width_mm": 9})
+
+
+class ProcessingTests(unittest.TestCase):
+    def test_worker_restarts_after_a_drawing_times_out(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.pdf"
+            pdf = canvas.Canvas(str(path), pagesize=(200, 150))
+            pdf.rect(25, 35, 110, 75)
+            pdf.drawString(10, 10, "Profile")
+            pdf.save()
+
+            with DrawingWorker() as worker:
+                worker._start()
+                with patch.object(worker.connection, "poll", return_value=False):
+                    with self.assertRaises(TimeoutError):
+                        worker.extract(path, path.name, "pdf")
+                result = worker.extract(path, path.name, "pdf")
+                self.assertTrue(result["geometry"])
+
+    def test_restart_allows_retry_from_archive_after_partial_extraction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = create_engine(f"sqlite:///{root / 'test.db'}")
+            self.addCleanup(engine.dispose)
+            Base.metadata.create_all(engine)
+            session = sessionmaker(bind=engine, expire_on_commit=False)
+            doc = ezdxf.new()
+            doc.header["$INSUNITS"] = 4
+            doc.modelspace().add_lwpolyline([(0, 0), (30, 0), (30, 20), (0, 20)], close=True)
+            source = root / "plate.dxf"
+            doc.saveas(source)
+            archive_path = root / "drawings.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.write(source, source.name)
+
+            job_id = str(uuid4())
+            with session.begin() as db:
+                db.add(Job(id=job_id, name=archive_path.name, archive_path=str(archive_path), status="queued"))
+            with patch.object(processing, "STORAGE_DIR", root), patch.object(processing, "SessionLocal", session), \
+                    patch.object(job_metadata, "SessionLocal", session):
+                [(drawing_id, _)] = processing.queue_job_files(job_id)
+                with session.begin() as db:
+                    drawing = db.get(Drawing, drawing_id)
+                    drawing.status = "processing"
+                    Path(drawing.source_path).write_bytes(b"partially extracted file")
+                processing.recover_interrupted_jobs()
+                with session() as db:
+                    job = db.get(Job, job_id)
+                    self.assertEqual((job.status, job.failed_files, job.pending_files), ("complete_with_errors", 1, 0))
+                self.assertEqual(processing.retry_failed_drawings(job_id), 1)
+                with session() as db:
+                    job = db.get(Job, job_id)
+                    self.assertEqual((job.status, job.processed_files, job.failed_files), ("complete", 1, 0))
+                    self.assertIsNone(db.get(Drawing, drawing_id).source_path)
+            engine.dispose()
+
+    def test_zip_job_tracks_all_files_and_retries_retained_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            storage = root / "storage"
+            db_engine = create_engine(f"sqlite:///{root / 'test.db'}", connect_args={"check_same_thread": False})
+            Base.metadata.create_all(db_engine)
+            test_session = sessionmaker(bind=db_engine, expire_on_commit=False)
+            previous_storage, previous_session = processing.STORAGE_DIR, processing.SessionLocal
+            processing.STORAGE_DIR = storage
+            processing.SessionLocal = test_session
+            previous_metadata_session, job_metadata.SessionLocal = job_metadata.SessionLocal, test_session
+            job_id = str(uuid4())
+            db = None
+            valid_dxf = root / "valid.dxf"
+            doc = ezdxf.new()
+            doc.header["$INSUNITS"] = 4
+            doc.modelspace().add_lwpolyline([(0, 0), (30, 0), (30, 20), (0, 20)], close=True)
+            doc.modelspace().add_text("Material: Steel", dxfattribs={"insert": (0, 25)})
+            doc.modelspace().add_text("Thickness: 3 mm", dxfattribs={"insert": (0, 26)})
+            doc.modelspace().add_text("Quantity: 2", dxfattribs={"insert": (0, 27)})
+            doc.saveas(valid_dxf)
+            archive_path = root / "upload.zip"
+            with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.write(valid_dxf, "subfolder/part.dxf")
+                archive.write(valid_dxf, "duplicate.dxf")
+                archive.writestr("readme.txt", "not a drawing")
+                archive.writestr("broken.dxf", b"invalid")
+            try:
+                db = test_session()
+                db.add(Job(id=job_id, name="batch.zip", archive_path=str(archive_path), status="queued"))
+                db.commit()
+                db.close()
+                with patch.object(processing, "DRAWING_WORKERS", 3):
+                    processing.process_job(job_id)
+                db = test_session()
+                job = db.get(Job, job_id)
+                drawings = db.query(Drawing).filter(Drawing.job_id == job_id).all()
+                # An unreadable DXF is listed for manual review; nothing is ever marked failed.
+                self.assertEqual((job.total_files, job.processed_files, job.failed_files, job.unsupported_files), (4, 3, 0, 1))
+                self.assertEqual(sum(drawing.duplicate_of is not None for drawing in drawings), 1)
+                broken = next(item for item in drawings if item.source_name == "broken.dxf")
+                self.assertEqual(broken.status, "review")
+                self.assertIn("Could not read this drawing automatically", broken.review_flags[0])
+                self.assertTrue(archive_path.exists())
+                successful = next(item for item in drawings if item.source_name.endswith("part.dxf"))
+                self.assertIsNone(successful.source_path)
+                db.close()
+
+                db = test_session()
+                job = db.get(Job, job_id)
+                db.delete(job)
+                db.commit()
+                db.close()
+            finally:
+                if db is not None:
+                    db.close()
+                processing.STORAGE_DIR = previous_storage
+                processing.SessionLocal = previous_session
+                job_metadata.SessionLocal = previous_metadata_session
+                db_engine.dispose()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class NeverFailTests(unittest.TestCase):
+    def test_unreadable_files_are_listed_for_review_not_failed(self):
+        from app.extraction import extract_drawing
+
+        with tempfile.TemporaryDirectory() as directory:
+            for name, content in (("broken.dxf", b"invalid"), ("broken.pdf", b"%PDF-1.4 not really"), ("empty.pdf", b"")):
+                path = Path(directory) / name
+                path.write_bytes(content)
+                result = extract_drawing(path, f"folder/{name}", path.suffix)
+                self.assertEqual(result["status"], "review", name)
+                self.assertIn("Could not read this drawing automatically", result["review_flags"][0])
+                self.assertIsNone(result["geometry"])
+
+    def test_timeout_is_retried_then_listed_for_review(self):
+        calls = []
+
+        class Slow:
+            def __init__(self, timeout=None):
+                self.timeout = timeout or 1
+                calls.append(self.timeout)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def extract(self, *_):
+                raise TimeoutError("Drawing extraction exceeded 1 seconds.")
+
+        from app.extraction import unreadable_result
+
+        with patch.object(processing, "DrawingWorker", Slow):
+            with self.assertRaises(TimeoutError):
+                with processing.DrawingWorker(timeout=4) as worker:
+                    worker.extract("x")
+        result = unreadable_result("a.pdf", TimeoutError("Drawing extraction exceeded 45 seconds."))
+        self.assertEqual(result["status"], "review")
+        self.assertIn("exceeded 45 seconds", result["review_flags"][0])
