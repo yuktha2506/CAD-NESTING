@@ -324,7 +324,7 @@ class NestingTests(unittest.TestCase):
         self.assertEqual(len(layouts[0]["parts"][0]["geometry"][0]["holes"]), 1)
         self.assertEqual(summary["component_area_mm2"], 3200)
 
-    def test_copies_interlock_on_dedicated_sheets_with_consistent_scrap(self):
+    def test_copies_interlock_with_other_components_and_consistent_scrap(self):
         concave = [{"outer": [[0, 0], [60, 0], [60, 20], [20, 20], [20, 60], [0, 60], [0, 0]], "holes": []}]
         square = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
         records = [self._record("L", concave, 2), self._record("S", square, 2)]
@@ -333,10 +333,10 @@ class NestingTests(unittest.TestCase):
             "spacing_mm": 3, "rotations": [0, 180],
         })
         self.assertFalse(excluded)
-        self.assertEqual([[part["drawing_id"] for part in sheet["parts"]] for sheet in layouts], [["L", "L"], ["S", "S"]])
-        self.assertEqual(layouts[0]["component_area_mm2"], 4000)
-        self.assertEqual(summary["unused_area_mm2"], 2 * 83 ** 2 - 4200)
-        self.assertEqual(summary["scrap_percent"], round(summary["unused_area_mm2"] / (2 * 83 ** 2) * 100, 2))
+        self.assertEqual([[part["drawing_id"] for part in sheet["parts"]] for sheet in layouts], [["L", "L", "S", "S"]])
+        self.assertEqual(layouts[0]["component_area_mm2"], 4200)
+        self.assertEqual(summary["unused_area_mm2"], 83 ** 2 - 4200)
+        self.assertEqual(summary["scrap_percent"], round(summary["unused_area_mm2"] / 83 ** 2 * 100, 2))
         validate_layout(layouts, 3)
 
     def test_pdf_export_is_a_valid_vector_document(self):
@@ -360,12 +360,13 @@ class NestingTests(unittest.TestCase):
 
     def test_auto_grouping_creates_separate_material_and_thickness_layouts(self):
         geometry = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
-        steel = self._record("steel", geometry)
+        steel = [self._record(f"steel-{index}", geometry) for index in range(4)]
+        thicker_steel = self._record("thicker-steel", geometry)
+        thicker_steel["thickness_mm"] = 6
         aluminum = self._record("aluminum", geometry)
         aluminum["material"] = "Aluminum"
-        aluminum["thickness_mm"] = 1.5
         layouts, excluded, summary = _nest_by_material_group(
-            [steel, aluminum],
+            [*steel, thicker_steel, aluminum],
             {
                 "sheet_length_mm": 100,
                 "sheet_width_mm": 50,
@@ -377,8 +378,11 @@ class NestingTests(unittest.TestCase):
             },
         )
         self.assertFalse(excluded)
-        self.assertEqual(summary["sheet_count"], 2)
-        self.assertEqual({(item["material"], item["thickness_mm"]) for item in layouts}, {("Steel", 3), ("Aluminum", 1.5)})
+        self.assertEqual(summary["sheet_count"], 3)
+        self.assertEqual({(item["material"], item["thickness_mm"]) for item in layouts}, {("Steel", 3), ("Steel", 6), ("Aluminum", 3)})
+        shared_sheet = next(sheet for sheet in layouts if (sheet["material"], sheet["thickness_mm"]) == ("Steel", 3))
+        self.assertEqual({part["drawing_id"] for part in shared_sheet["parts"]}, {record["id"] for record in steel})
+        validate_layout(layouts, 2)
 
     def test_scale_edit_rescales_dimensions_without_distorting_outline(self):
         drawing = SimpleNamespace(
