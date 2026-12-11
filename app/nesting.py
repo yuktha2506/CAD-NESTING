@@ -46,8 +46,7 @@ def _fits(shape, sheet, clearance, sheet_length, sheet_width, tree):
     query_shape = box(min_x - clearance, min_y - clearance, max_x + clearance, max_y + clearance)
     for index in tree.query(query_shape) if tree is not None else ():
         placed = sheet[int(index)]["shape"]
-        distance = shape.distance(placed)
-        if (clearance > epsilon and distance + epsilon < clearance) or (
+        if (clearance > epsilon and shape.dwithin(placed, clearance - epsilon)) or (
             clearance <= epsilon and shape.relate_pattern(placed, "T********")
         ):
             return False
@@ -83,8 +82,7 @@ def _candidate_positions(shape, sheet, clearance, contacts):
     return {(max(0.0, x), max(0.0, y)) for x, y in positions}
 
 
-def _position_on_sheet(shape, sheet, clearance, sheet_length, sheet_width, vertical, contacts):
-    tree = STRtree([item["shape"] for item in sheet]) if sheet else None
+def _position_on_sheet(shape, sheet, clearance, sheet_length, sheet_width, vertical, contacts, tree):
     _, _, right, top = shape.bounds
     positions = _candidate_positions(shape, sheet, clearance, contacts)
     for x, y in sorted(positions, key=lambda p: p if vertical else (p[1], p[0])):
@@ -126,61 +124,113 @@ def _grid_layout(profiles, quantity, clearance, length, width):
     ]
 
 
-def _compact_layout(profiles, quantity, clearance, length, width, vertical):
+def _compact_layout(parts, clearance, length, width, vertical):
     sheets = []
     placements = []
-    for _ in range(quantity):
-        if not sheets:
-            sheets.append([])
-            placements.append([])
-        sheet = sheets[-1]
-        choices = []
-        for angle, footprint, contacts in profiles:
-            position = _position_on_sheet(footprint, sheet, clearance, length, width, vertical, contacts)
-            if position is not None:
-                shape, x, y = position
-                choices.append(((x, y, shape.bounds[2], shape.bounds[3]) if vertical else
-                                (y, x, shape.bounds[3], shape.bounds[2]), angle, shape, x, y, contacts))
-        if not choices:
-            if not sheet:
-                return []
-            sheets.append([])
-            placements.append([])
-            angle, shape, contacts = profiles[0]
-            sheet = sheets[-1]
-            x = y = 0.0
+    for part_index, footprints in parts:
+        for sheet, entries in zip(sheets, placements):
+            choices = []
+            tree = STRtree([item["shape"] for item in sheet])
+            for angle, footprint, contacts in footprints:
+                position = _position_on_sheet(footprint, sheet, clearance, length, width, vertical, contacts, tree)
+                if position is not None:
+                    shape, x, y = position
+                    right, top = shape.bounds[2:]
+                    score = (x, y, right, top) if vertical else (y, x, top, right)
+                    choices.append((score, angle, shape, x, y, contacts))
+            if choices:
+                _, angle, shape, x, y, contacts = min(choices, key=lambda choice: (choice[0], choice[1]))
+                break
         else:
-            _, angle, shape, x, y, contacts = min(choices, key=lambda choice: (choice[0], choice[1]))
+            _, angle, shape, x, y, contacts = min(
+                (((footprint.bounds[2] if vertical else footprint.bounds[3]), angle, footprint, 0.0, 0.0, contacts)
+                 for angle, footprint, contacts in footprints),
+                key=lambda choice: (choice[0], choice[1]),
+            )
+            sheet, entries = [], []
+            sheets.append(sheet)
+            placements.append(entries)
         sheet.append({"shape": shape, "contacts": [(px + x, py + y) for px, py in contacts]})
-        placements[-1].append((angle, x, y))
+        entries.append((part_index, angle, x, y))
     return placements
 
 
-def _pack_part(profiles, quantity, clearance, length, width, planning):
+def _pack_group(parts, clearance, length, width):
+    # A grid is a fast baseline for high quantities of a single profile.
+    grids = []
+    for index, (_, _, _, quantity, _, footprints) in enumerate(parts):
+        for batch in _grid_layout(footprints, quantity, clearance, length, width):
+            grids.append([(index, angle, x, y) for angle, x, y in batch])
+    if not grids:
+        return []
+    candidates = [grids]
+    instance_count = sum(part[3] for part in parts)
+    if instance_count <= 100:
+        rectangles = [
+            [(angle, box(*footprint.bounds), []) for angle, footprint, _ in part[5]]
+            for part in parts
+        ]
+        instances = [(index, rectangles[index]) for index, part in enumerate(parts) for _ in range(part[3])]
+        candidates.extend(_compact_layout(instances, clearance, length, width, vertical) for vertical in (False, True))
+        minimum_sheets = ceil(sum(part[2].area * part[3] for part in parts) / (length * width) - 1e-9)
+        if min(map(len, candidates)) > minimum_sheets:
+            # Concave profiles can fit into spaces that their bounding boxes cannot.
+            instances = [(index, part[5]) for index, part in enumerate(parts) for _ in range(part[3])]
+            candidates.extend(_compact_layout(instances, clearance, length, width, vertical)
+                              for vertical in (False, True))
+    elif len(parts) > 1:
+        candidates.append(_pack_grid_blocks(grids, parts, clearance, length, width))
+
+    def score(sheets):
+        occupied = perimeter = 0.0
+        for sheet in sheets:
+            used_length = max(x + parts[index][4][angle].bounds[2] for index, angle, x, y in sheet)
+            used_width = max(y + parts[index][4][angle].bounds[3] for index, angle, x, y in sheet)
+            occupied += used_length * used_width
+            perimeter += used_length + used_width
+        return len(sheets), round(occupied, 6), perimeter
+
+    return min(candidates, key=score)
+
+
+def _pack_grid_blocks(grids, parts, clearance, length, width):
+    # Large runs share sheets using rectangular blocks of repeated parts.
+    # Backfill each row before opening another row or sheet.
+    blocks = []
+    for batch in grids:
+        right = max(x + parts[index][4][angle].bounds[2] for index, angle, x, y in batch)
+        top = max(y + parts[index][4][angle].bounds[3] for index, angle, x, y in batch)
+        blocks.append((top, right, batch))
+    blocks.sort(key=lambda block: (block[0], block[1]), reverse=True)
+    sheets = [[]]
+    rows = []
+    for height, span, batch in blocks:
+        for row_index, (x, y) in enumerate(rows):
+            if x + span <= length + 1e-8:
+                rows[row_index] = (x + span + clearance, y)
+                break
+        else:
+            y = next_y if rows else 0.0
+            if y + height > width + 1e-8:
+                sheets.append([])
+                rows = []
+                y = 0.0
+            x = 0.0
+            rows.append((span + clearance, y))
+            next_y = y + height + clearance
+        sheets[-1].extend((index, angle, x + dx, y + dy) for index, angle, dx, dy in batch)
+    return sheets
+
+
+def _footprints(profiles, length, width, planning, use_contacts):
     footprints = []
     for angle, shape in profiles.items():
         footprint = box(*shape.bounds) if planning else shape
         _, _, right, top = footprint.bounds
         if right <= length + 1e-8 and top <= width + 1e-8:
-            contacts = _contact_points(footprint) if 1 < quantity <= 30 and not footprint.equals(box(*shape.bounds)) else []
+            contacts = _contact_points(footprint) if use_contacts and not footprint.equals(box(*shape.bounds)) else []
             footprints.append((angle, footprint, contacts))
-    if not footprints:
-        return []
-    candidates = [_grid_layout(footprints, quantity, clearance, length, width)]
-    if 1 < quantity <= 60:
-        candidates.extend(_compact_layout(footprints, quantity, clearance, length, width, vertical)
-                          for vertical in (False, True))
-
-    def score(sheets):
-        occupied = perimeter = 0.0
-        for sheet in sheets:
-            used_length = max(x + profiles[angle].bounds[2] for angle, x, y in sheet)
-            used_width = max(y + profiles[angle].bounds[3] for angle, x, y in sheet)
-            occupied += used_length * used_width
-            perimeter += used_length + used_width
-        return len(sheets), round(occupied, 6), perimeter
-
-    return min((sheets for sheets in candidates if sheets), key=score, default=[])
+    return footprints
 
 
 def _serialize_shape(shape):
@@ -257,8 +307,8 @@ def nest_parts(records, config):
             f"Nesting contains {instance_total} part instances; the configured limit is {MAX_NESTING_INSTANCES}."
         )
 
-    prepared.sort(key=lambda item: (str(item[0]).casefold(), str(item[1].get("source_name") or "").casefold(), item[1]["id"]))
-    sheets = []
+    prepared.sort(key=lambda item: (-item[2].envelope.area, -item[2].area, str(item[0]).casefold(), item[1]["id"]))
+    parts = []
     planning = config.get("planning_preview", False)
     for name, record, base_shape, quantity in prepared:
         profiles = {}
@@ -266,36 +316,39 @@ def nest_parts(records, config):
             profile = affinity.rotate(base_shape, angle, origin=(0, 0), use_radians=False)
             min_x, min_y, _, _ = profile.bounds
             profiles[angle] = _translated(profile, -min_x, -min_y)
-        batches = _pack_part(profiles, quantity, clearance, length, width, planning)
-        if not batches:
+        footprints = _footprints(profiles, length, width, planning, use_contacts=1 < instance_total <= 40)
+        if not footprints:
             excluded.append({
                 "drawing_id": record["id"],
                 "name": name,
                 "reason": f"Part does not fit on a {length:g} x {width:g} mm sheet at any allowed rotation.",
             })
             continue
-        instance_index = 0
-        for batch in batches:
-            entries = []
-            for angle, x, y in batch:
-                instance_index += 1
-                entries.append({
-                    "instance_id": f'{record["id"]}:{instance_index}',
-                    "drawing_id": record["id"],
-                    "part_number": record.get("part_number") or name,
-                    "component_name": record.get("component_name") or "",
-                    "quantity": quantity,
-                    "rotation": angle,
-                    "x_mm": x,
-                    "y_mm": y,
-                    "geometry": _serialize_shape(_translated(profiles[angle], x, y)),
-                })
-            sheets.append((entries, base_shape.area * len(entries)))
+        parts.append((name, record, base_shape, quantity, profiles, footprints))
 
+    sheets = _pack_group(parts, clearance, length, width)
+    instance_counts = [0] * len(parts)
     layouts = []
     total_area = length * width * len(sheets)
     component_area = 0.0
-    for index, (entries, sheet_area) in enumerate(sheets):
+    for index, sheet in enumerate(sheets):
+        entries = []
+        sheet_area = 0.0
+        for part_index, angle, x, y in sheet:
+            name, record, base_shape, quantity, profiles, _ = parts[part_index]
+            instance_counts[part_index] += 1
+            sheet_area += base_shape.area
+            entries.append({
+                "instance_id": f'{record["id"]}:{instance_counts[part_index]}',
+                "drawing_id": record["id"],
+                "part_number": record.get("part_number") or name,
+                "component_name": record.get("component_name") or "",
+                "quantity": quantity,
+                "rotation": angle,
+                "x_mm": x,
+                "y_mm": y,
+                "geometry": _serialize_shape(_translated(profiles[angle], x, y)),
+            })
         component_area += sheet_area
         layouts.append({
             "sheet_number": index + 1,
@@ -303,8 +356,6 @@ def nest_parts(records, config):
             "sheet_width_mm": width,
             "material": config["material"],
             "thickness_mm": config["thickness_mm"],
-            "part_number": entries[0]["part_number"],
-            "drawing_id": entries[0]["drawing_id"],
             "placed_count": len(entries),
             "utilization_percent": round(sheet_area / (length * width) * 100, 2),
             "scrap_percent": round((1 - sheet_area / (length * width)) * 100, 2),
