@@ -20,8 +20,6 @@ def _draw_sheet(pdf, layout, summary, total_sheets):
     )
     pdf.drawString(margin_x, page_height - 20 * mm, title)
     pdf.drawRightString(page_width - margin_x, page_height - 20 * mm, f'{length:g} x {width:g} mm')
-    if layout.get("part_number"):
-        pdf.drawString(margin_x, page_height - 25 * mm, f'Part: {layout["part_number"]}')
 
     pdf.setLineWidth(0.35)
     pdf.setStrokeColorRGB(0.12, 0.19, 0.23)
