@@ -1,15 +1,35 @@
 from itertools import product
-from math import ceil, floor, isfinite, sqrt
+from math import ceil, hypot, isfinite
+from time import monotonic
 
 from shapely import affinity
+from shapely.errors import GEOSException
 from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
-from app.config import MAX_NESTING_INSTANCES
+from app.config import MAX_NESTING_INSTANCES, NESTING_TIMEOUT_SECONDS
+from app.contours import placed_contour_paths
 from app.nesting_exclusions import blocking_flags
 
 class NestingError(ValueError):
     pass
+
+
+class PackingTimeout(NestingError):
+    pass
+
+
+def normalize_rotations(angles):
+    if not angles or len(angles) > 36 or any(not isfinite(angle) for angle in angles):
+        raise NestingError("Enter between 1 and 36 finite rotation angles.")
+    return sorted({round(angle % 360, 9) % 360 for angle in angles})
+
+
+def manufacturing_offsets(spacing_mm=0, kerf_mm=0, margin_mm=0):
+    if any(not isfinite(value) or value < 0 for value in (spacing_mm, kerf_mm, margin_mm)):
+        raise NestingError("Clearance, kerf and sheet margin must be non-negative finite values.")
+    return spacing_mm + kerf_mm, margin_mm + kerf_mm / 2
 
 
 def _shape_from_record(record):
@@ -22,8 +42,6 @@ def _shape_from_record(record):
         polygons.append(Polygon(outer, item.get("holes", [])))
     if not polygons:
         raise NestingError(f"{record.get('part_number') or record.get('source_name')}: no closed outline.")
-    from shapely.ops import unary_union
-
     shape = unary_union(polygons)
     if shape.is_empty or not shape.is_valid:
         raise NestingError(f"{record.get('part_number') or record.get('source_name')}: invalid geometry.")
@@ -38,199 +56,211 @@ def _translated(shape, x, y):
     return affinity.translate(shape, xoff=x, yoff=y)
 
 
-def _fits(shape, sheet, clearance, sheet_length, sheet_width, tree):
+def _separated(shape, other, clearance):
     min_x, min_y, max_x, max_y = shape.bounds
-    epsilon = 1e-7
-    if min_x < -epsilon or min_y < -epsilon or max_x > sheet_length + epsilon or max_y > sheet_width + epsilon:
-        return False
-    query_shape = box(min_x - clearance, min_y - clearance, max_x + clearance, max_y + clearance)
-    for index in tree.query(query_shape) if tree is not None else ():
-        placed = sheet[int(index)]["shape"]
-        if (clearance > epsilon and shape.dwithin(placed, clearance - epsilon)) or (
-            clearance <= epsilon and shape.relate_pattern(placed, "T********")
-        ):
+    x, y, right, top = other.bounds
+    dx, dy = max(x - max_x, min_x - right, 0), max(y - max_y, min_y - top, 0)
+    if clearance <= 1e-7:
+        return dx > 0 or dy > 0 or not shape.relate_pattern(other, "T********")
+    if hypot(dx, dy) >= clearance - 1e-7:
+        return True
+    return not shape.dwithin(other, clearance - 1e-7)
+
+
+class PackedSheet:
+    def __init__(self):
+        self.shapes = []
+        self.placements = []
+        self.contact_points = []
+        self.tree = None
+        self.indexed_count = 0
+        self.used_length = self.used_width = 0.0
+        self.area = 0.0
+
+    def add(self, placement, shape, contacts):
+        self.placements.append(placement)
+        self.shapes.append(shape)
+        _, _, right, top = shape.bounds
+        self.used_length = max(self.used_length, right)
+        self.used_width = max(self.used_width, top)
+        self.area += shape.area
+        x, y = placement[2:]
+        self.contact_points.append([(px + x, py + y) for px, py in contacts])
+        count = len(self.shapes)
+        if count == 16 or (count >= 32 and count - self.indexed_count >= max(32, count // 8)):
+            self.tree = STRtree(self.shapes)
+            self.indexed_count = count
+
+
+def _fits(shape, sheet, clearance):
+    min_x, min_y, max_x, max_y = shape.bounds
+    if sheet.tree is not None:
+        query = box(min_x - clearance, min_y - clearance, max_x + clearance, max_y + clearance)
+        if any(not _separated(shape, sheet.shapes[int(index)], clearance) for index in sheet.tree.query(query)):
             return False
-    return True
+    return all(_separated(shape, other, clearance) for other in sheet.shapes[sheet.indexed_count:])
 
 
 def _contact_points(shape):
     simplified = shape.simplify(.05, preserve_topology=True)
-    points = list((simplified if simplified.geom_type == "Polygon" else simplified.convex_hull).exterior.coords)[:-1]
-    if len(points) > 16:
-        points = list(simplified.convex_hull.exterior.coords)[:-1]
-    step = max(1, ceil(len(points) / 12))
-    return points[::step]
+    polygons = [simplified] if simplified.geom_type == "Polygon" else list(simplified.geoms)
+    points = []
+    for polygon in polygons:
+        ring = list(polygon.exterior.coords)[:-1]
+        points.extend(ring[::max(1, ceil(len(ring) / 12))])
+    return points[::max(1, ceil(len(points) / 16))]
 
 
-def _candidate_positions(shape, sheet, clearance, contacts):
+def _candidate_positions(shape, sheet, clearance, thorough, search_limit):
     _, _, shape_max_x, shape_max_y = shape.bounds
-    positions = {(0.0, 0.0)}
-    for placed in sheet:
-        placed_min_x, placed_min_y, placed_max_x, placed_max_y = placed["shape"].bounds
+    positions = {(0.0, 0.0), (sheet.used_length + clearance, 0.0), (0.0, sheet.used_width + clearance)}
+    first = 0 if thorough else max(0, len(sheet.shapes) - (6 if search_limit else 16))
+    for index in range(first, len(sheet.shapes)):
+        placed = sheet.shapes[index]
+        placed_min_x, placed_min_y, placed_max_x, placed_max_y = placed.bounds
         positions.update(product(
-            (0.0, placed_max_x + clearance, placed_min_x, placed_min_x - shape_max_x - clearance),
-            (0.0, placed_max_y + clearance, placed_min_y, placed_min_y - shape_max_y - clearance),
+            (0.0, placed_max_x + clearance, placed_min_x, placed_min_x - shape_max_x - clearance,
+             placed_max_x - shape_max_x),
+            (0.0, placed_max_y + clearance, placed_min_y, placed_min_y - shape_max_y - clearance,
+             placed_max_y - shape_max_y),
         ))
-        if contacts:
-            for (px, py), (sx, sy) in product(placed["contacts"], contacts):
-                positions.update((
-                    (px - sx + clearance, py - sy + clearance),
-                    (px - sx - clearance, py - sy + clearance),
-                    (px - sx + clearance, py - sy - clearance),
-                    (px - sx - clearance, py - sy - clearance),
-                ))
+        polygons = [placed] if placed.geom_type == "Polygon" else placed.geoms
+        for polygon in polygons:
+            for hole in polygon.interiors:
+                left, bottom, right, top = hole.bounds
+                if right - left >= shape_max_x and top - bottom >= shape_max_y:
+                    positions.add(((left + right - shape_max_x) / 2, (bottom + top - shape_max_y) / 2))
+                    positions.add((left + clearance, bottom + clearance))
     return {(max(0.0, x), max(0.0, y)) for x, y in positions}
 
 
-def _position_on_sheet(shape, sheet, clearance, sheet_length, sheet_width, vertical, contacts, tree):
+def _contour_contact_positions(sheet, contacts, thorough, clearance):
+    if not contacts:
+        return set()
+    positions = set()
+    neighbors = sheet.contact_points if thorough else sheet.contact_points[-2:]
+    offsets = ((1, 1), (-1, 1), (1, -1), (-1, -1), (0, 1), (1, 0))
+    for placed_points in neighbors:
+        for (px, py), (sx, sy) in product(placed_points, contacts):
+            x, y = px - sx, py - sy
+            positions.update((max(0.0, x + dx * clearance), max(0.0, y + dy * clearance)) for dx, dy in offsets)
+    return positions
+
+
+def _position_on_sheet(shape, sheet, clearance, sheet_length, sheet_width, vertical, contacts, thorough, deadline,
+                       search_limit):
     _, _, right, top = shape.bounds
-    positions = _candidate_positions(shape, sheet, clearance, contacts)
-    for x, y in sorted(positions, key=lambda p: p if vertical else (p[1], p[0])):
-        if x + right > sheet_length + 1e-7 or y + top > sheet_width + 1e-7:
-            continue
-        positioned = _translated(shape, x, y)
-        if _fits(positioned, sheet, clearance, sheet_length, sheet_width, tree):
-            return positioned, x, y
-    return None
+    anchors = _candidate_positions(shape, sheet, clearance, thorough, search_limit)
+
+    def search(positions, limit):
+        viable = sorted(((x, y) for x, y in positions if x + right <= sheet_length + 1e-7
+                         and y + top <= sheet_width + 1e-7), key=lambda p: p if vertical else (p[1], p[0]))
+        if limit and len(viable) > limit:
+            # Sample the full frontier as well as the first, lowest positions.
+            head = limit // 2
+            step = ceil((len(viable) - head) / (limit - head))
+            viable = viable[:head] + viable[head::step]
+        for index, (x, y) in enumerate(viable):
+            if index % 64 == 0 and monotonic() >= deadline:
+                raise PackingTimeout("Nesting reached the execution limit before finding a complete layout.")
+            positioned = _translated(shape, x, y)
+            if _fits(positioned, sheet, clearance):
+                return positioned, x, y
+        return None
+
+    if thorough:
+        return search(anchors | _contour_contact_positions(sheet, contacts, True, clearance), None)
+    return search(anchors, search_limit) or search(
+        _contour_contact_positions(sheet, contacts, False, clearance) - anchors,
+        search_limit // 2 if search_limit else None,
+    )
 
 
-def _grid_layout(profiles, quantity, clearance, length, width):
-    best = None
-    for angle, footprint, _ in profiles:
-        _, _, part_length, part_width = footprint.bounds
-        columns = floor((length + clearance + 1e-8) / (part_length + clearance))
-        rows = floor((width + clearance + 1e-8) / (part_width + clearance))
-        capacity = columns * rows
-        if not capacity:
-            continue
-        target = min(quantity, capacity)
-        min_columns = ceil(target / rows)
-        balanced_columns = round(sqrt(target * (part_width + clearance) / (part_length + clearance)))
-        for columns_used in {min(columns, target), min_columns, min(columns, max(min_columns, balanced_columns))}:
-            per_sheet = columns_used * rows
-            sheet_count = ceil(quantity / per_sheet)
-            first_count = min(quantity, per_sheet)
-            occupied_length = columns_used * (part_length + clearance) - clearance
-            occupied_width = ceil(first_count / columns_used) * (part_width + clearance) - clearance
-            score = (sheet_count, round(occupied_length * occupied_width, 6), occupied_length + occupied_width, angle)
-            if best is None or score < best[0]:
-                best = (score, angle, columns_used, per_sheet, part_length + clearance, part_width + clearance)
-    if best is None:
-        return []
-    _, angle, columns, capacity, dx, dy = best
-    return [
-        [(angle, (index % columns) * dx, (index // columns) * dy) for index in range(min(capacity, quantity - start))]
-        for start in range(0, quantity, capacity)
-    ]
-
-
-def _compact_layout(parts, clearance, length, width, vertical):
+def _compact_layout(parts, order, clearance, length, width, vertical, thorough, deadline, search_limit=None):
     sheets = []
-    placements = []
-    for part_index, footprints in parts:
-        for sheet, entries in zip(sheets, placements):
-            choices = []
-            tree = STRtree([item["shape"] for item in sheet])
-            for angle, footprint, contacts in footprints:
-                position = _position_on_sheet(footprint, sheet, clearance, length, width, vertical, contacts, tree)
-                if position is not None:
+    blocked = {}
+    dimension = 2 if vertical else 3
+    for part_index in order:
+        _, _, base_shape, quantity, _, footprints = parts[part_index]
+        footprints = sorted(footprints, key=lambda item: (item[1].bounds[dimension], item[0]))
+        failed = blocked.setdefault(base_shape.wkb, {}) if search_limit else {}
+        filled_for_part = set()
+        for _ in range(quantity):
+            if monotonic() >= deadline:
+                raise PackingTimeout("Nesting reached the execution limit before finding a complete layout.")
+            recent_sheets = sheets if thorough else sheets[-(2 if search_limit else 8):]
+            for sheet in recent_sheets:
+                if (sheet in filled_for_part or failed.get(sheet) == len(sheet.shapes)
+                        or sheet.area + base_shape.area > length * width + 1e-6):
+                    continue
+                choices = []
+                for angle, footprint, contacts in footprints:
+                    position = _position_on_sheet(footprint, sheet, clearance, length, width, vertical, contacts,
+                                                  thorough, deadline, search_limit)
+                    if position is None:
+                        continue
                     shape, x, y = position
                     right, top = shape.bounds[2:]
                     score = (x, y, right, top) if vertical else (y, x, top, right)
                     choices.append((score, angle, shape, x, y, contacts))
-            if choices:
-                _, angle, shape, x, y, contacts = min(choices, key=lambda choice: (choice[0], choice[1]))
-                break
-        else:
-            _, angle, shape, x, y, contacts = min(
-                (((footprint.bounds[2] if vertical else footprint.bounds[3]), angle, footprint, 0.0, 0.0, contacts)
-                 for angle, footprint, contacts in footprints),
-                key=lambda choice: (choice[0], choice[1]),
-            )
-            sheet, entries = [], []
-            sheets.append(sheet)
-            placements.append(entries)
-        sheet.append({"shape": shape, "contacts": [(px + x, py + y) for px, py in contacts]})
-        entries.append((part_index, angle, x, y))
-    return placements
-
-
-def _pack_group(parts, clearance, length, width):
-    # A grid is a fast baseline for high quantities of a single profile.
-    grids = []
-    for index, (_, _, _, quantity, _, footprints) in enumerate(parts):
-        for batch in _grid_layout(footprints, quantity, clearance, length, width):
-            grids.append([(index, angle, x, y) for angle, x, y in batch])
-    if not grids:
-        return []
-    candidates = [grids]
-    instance_count = sum(part[3] for part in parts)
-    if instance_count <= 100:
-        rectangles = [
-            [(angle, box(*footprint.bounds), []) for angle, footprint, _ in part[5]]
-            for part in parts
-        ]
-        instances = [(index, rectangles[index]) for index, part in enumerate(parts) for _ in range(part[3])]
-        candidates.extend(_compact_layout(instances, clearance, length, width, vertical) for vertical in (False, True))
-        minimum_sheets = ceil(sum(part[2].area * part[3] for part in parts) / (length * width) - 1e-9)
-        if min(map(len, candidates)) > minimum_sheets:
-            # Concave profiles can fit into spaces that their bounding boxes cannot.
-            instances = [(index, part[5]) for index, part in enumerate(parts) for _ in range(part[3])]
-            candidates.extend(_compact_layout(instances, clearance, length, width, vertical)
-                              for vertical in (False, True))
-    elif len(parts) > 1:
-        candidates.append(_pack_grid_blocks(grids, parts, clearance, length, width))
-
-    def score(sheets):
-        occupied = perimeter = 0.0
-        for sheet in sheets:
-            used_length = max(x + parts[index][4][angle].bounds[2] for index, angle, x, y in sheet)
-            used_width = max(y + parts[index][4][angle].bounds[3] for index, angle, x, y in sheet)
-            occupied += used_length * used_width
-            perimeter += used_length + used_width
-        return len(sheets), round(occupied, 6), perimeter
-
-    return min(candidates, key=score)
-
-
-def _pack_grid_blocks(grids, parts, clearance, length, width):
-    # Large runs share sheets using rectangular blocks of repeated parts.
-    # Backfill each row before opening another row or sheet.
-    blocks = []
-    for batch in grids:
-        right = max(x + parts[index][4][angle].bounds[2] for index, angle, x, y in batch)
-        top = max(y + parts[index][4][angle].bounds[3] for index, angle, x, y in batch)
-        blocks.append((top, right, batch))
-    blocks.sort(key=lambda block: (block[0], block[1]), reverse=True)
-    sheets = [[]]
-    rows = []
-    for height, span, batch in blocks:
-        for row_index, (x, y) in enumerate(rows):
-            if x + span <= length + 1e-8:
-                rows[row_index] = (x + span + clearance, y)
-                break
-        else:
-            y = next_y if rows else 0.0
-            if y + height > width + 1e-8:
-                sheets.append([])
-                rows = []
-                y = 0.0
-            x = 0.0
-            rows.append((span + clearance, y))
-            next_y = y + height + clearance
-        sheets[-1].extend((index, angle, x + dx, y + dy) for index, angle, dx, dy in batch)
+                    if not thorough:
+                        break
+                if choices:
+                    _, angle, shape, x, y, contacts = min(choices, key=lambda choice: (choice[0], choice[1]))
+                    break
+                filled_for_part.add(sheet)
+                failed[sheet] = len(sheet.shapes)
+            else:
+                angle, shape, contacts = footprints[0]
+                sheet = PackedSheet()
+                sheets.append(sheet)
+                x = y = 0.0
+            sheet.add((part_index, angle, x, y), shape, contacts)
     return sheets
 
 
-def _footprints(profiles, length, width, planning, use_contacts):
-    footprints = []
+def _pack_group(parts, clearance, length, width, deadline):
+    if not parts:
+        return []
+    count = sum(part[3] for part in parts)
+    order = list(range(len(parts)))
+    best = _compact_layout(parts, order, clearance, length, width, False, False, deadline,
+                           search_limit=40 if count > 160 else None)
+    # Keep a complete layout available while looking for improvements.
+    if count <= 160:
+        by_area = sorted(order, key=lambda index: -parts[index][2].area)
+
+        def score(sheets):
+            return (len(sheets), round(sum(sheet.used_length * sheet.used_width for sheet in sheets), 6),
+                    sum(sheet.used_length + sheet.used_width for sheet in sheets))
+
+        improvement_deadline = min(deadline, monotonic() + 12)
+        for trial_order, vertical in ((order, True), (by_area, False)):
+            try:
+                candidate = _compact_layout(parts, trial_order, clearance, length, width, vertical,
+                                            count <= 32, improvement_deadline)
+            except PackingTimeout:
+                break
+            if score(candidate) < score(best):
+                best = candidate
+    return [sheet.placements for sheet in best]
+
+
+def _footprints(profiles, length, width):
+    result = []
+    rectangular_sizes = set()
     for angle, shape in profiles.items():
-        footprint = box(*shape.bounds) if planning else shape
-        _, _, right, top = footprint.bounds
-        if right <= length + 1e-8 and top <= width + 1e-8:
-            contacts = _contact_points(footprint) if use_contacts and not footprint.equals(box(*shape.bounds)) else []
-            footprints.append((angle, footprint, contacts))
-    return footprints
+        right, top = shape.bounds[2:]
+        if right > length + 1e-7 or top > width + 1e-7:
+            continue
+        rectangle = shape.geom_type == "Polygon" and not shape.interiors and shape.equals(shape.envelope)
+        if rectangle:
+            size = (round(right, 9), round(top, 9))
+            if size in rectangular_sizes:
+                continue
+            rectangular_sizes.add(size)
+        result.append((angle, shape, [] if rectangle else _contact_points(shape)))
+    return result
 
 
 def _serialize_shape(shape):
@@ -250,18 +280,20 @@ def _serialize_shape(shape):
 def nest_parts(records, config):
     length = float(config["sheet_length_mm"])
     width = float(config["sheet_width_mm"])
-    clearance = float(config.get("spacing_mm", 5))
-    rotations = sorted(set(config.get("rotations", [0, 90, 180, 270])))
+    deadline = config.get("_deadline", monotonic() + NESTING_TIMEOUT_SECONDS)
+    clearance, margin = manufacturing_offsets(config.get("spacing_mm", 5), config.get("kerf_mm", 0),
+                                               config.get("sheet_margin_mm", 0))
+    rotations = normalize_rotations(config.get("rotations", [0, 90, 180, 270]))
     if not isfinite(length) or not isfinite(width) or length <= 0 or width <= 0:
         raise NestingError("Sheet length and width must be positive finite values.")
-    if not isfinite(clearance) or clearance < 0:
-        raise NestingError("Part spacing must be a non-negative finite value.")
-    if not rotations or any(angle not in (0, 90, 180, 270) for angle in rotations):
-        raise NestingError("Rotations may only contain 0, 90, 180, and 270 degrees.")
+    if 2 * margin >= min(length, width):
+        raise NestingError("The sheet margin and kerf leave no usable cutting area.")
 
     prepared = []
     excluded = []
     for record in records:
+        if monotonic() >= deadline:
+            raise PackingTimeout("Nesting reached the execution limit while preparing component profiles.")
         name = record.get("part_number") or record.get("source_name")
         flags = list(record.get("review_flags") or [])
         if record.get("status") == "unsupported":
@@ -276,6 +308,11 @@ def nest_parts(records, config):
             continue
         if not record.get("geometry"):
             excluded.append({"drawing_id": record["id"], "name": name, "reason": "No usable closed geometry was extracted."})
+            continue
+        if any(flag.startswith(("Raster-derived outline", "A vector contour could not be reproduced",
+                                "Could not flatten a ")) for flag in flags):
+            excluded.append({"drawing_id": record["id"], "name": name,
+                             "reason": "The source did not yield a verified vector contour. Supply a closed DXF or dimensioned vector PDF."})
             continue
         if not record.get("material") or record.get("thickness_mm") is None:
             excluded.append({"drawing_id": record["id"], "name": name, "reason": "Material and thickness must be reviewed before nesting."})
@@ -296,7 +333,7 @@ def nest_parts(records, config):
             quantity = int(record["quantity"])
             if quantity < 1:
                 raise NestingError("Quantity must be greater than zero.")
-        except (NestingError, TypeError, ValueError) as exc:
+        except (NestingError, TypeError, ValueError, GEOSException) as exc:
             excluded.append({"drawing_id": record["id"], "name": name, "reason": str(exc)})
             continue
         prepared.append((name, record, shape, quantity))
@@ -307,26 +344,34 @@ def nest_parts(records, config):
             f"Nesting contains {instance_total} part instances; the configured limit is {MAX_NESTING_INSTANCES}."
         )
 
+    geometry_tolerance = max(
+        (max((item.get("chord_error_units", 0) for item in record["geometry"]), default=0)
+         * record["scale_mm_per_unit"] for _, record, _, _ in prepared), default=0,
+    )
+    clearance += 2 * geometry_tolerance
+    margin += geometry_tolerance
+    cut_length, cut_width = length - 2 * margin, width - 2 * margin
     prepared.sort(key=lambda item: (-item[2].envelope.area, -item[2].area, str(item[0]).casefold(), item[1]["id"]))
     parts = []
-    planning = config.get("planning_preview", False)
+    origins = {}
     for name, record, base_shape, quantity in prepared:
         profiles = {}
         for angle in rotations:
             profile = affinity.rotate(base_shape, angle, origin=(0, 0), use_radians=False)
             min_x, min_y, _, _ = profile.bounds
             profiles[angle] = _translated(profile, -min_x, -min_y)
-        footprints = _footprints(profiles, length, width, planning, use_contacts=1 < instance_total <= 40)
+            origins[record["id"], angle] = (min_x, min_y)
+        footprints = _footprints(profiles, cut_length, cut_width)
         if not footprints:
             excluded.append({
                 "drawing_id": record["id"],
                 "name": name,
-                "reason": f"Part does not fit on a {length:g} x {width:g} mm sheet at any allowed rotation.",
+                "reason": f"Part does not fit inside the usable area of a {length:g} x {width:g} mm sheet at any allowed rotation.",
             })
             continue
         parts.append((name, record, base_shape, quantity, profiles, footprints))
 
-    sheets = _pack_group(parts, clearance, length, width)
+    sheets = _pack_group(parts, clearance, cut_length, cut_width, deadline)
     instance_counts = [0] * len(parts)
     layouts = []
     total_area = length * width * len(sheets)
@@ -338,17 +383,28 @@ def nest_parts(records, config):
             name, record, base_shape, quantity, profiles, _ = parts[part_index]
             instance_counts[part_index] += 1
             sheet_area += base_shape.area
-            entries.append({
+            x += margin
+            y += margin
+            raw_left, raw_bottom, raw_right, raw_top = base_shape.bounds
+            entry = {
                 "instance_id": f'{record["id"]}:{instance_counts[part_index]}',
                 "drawing_id": record["id"],
                 "part_number": record.get("part_number") or name,
                 "component_name": record.get("component_name") or "",
                 "quantity": quantity,
+                "area_mm2": base_shape.area,
+                "original_length_mm": record.get("length_mm") or raw_right - raw_left,
+                "original_width_mm": record.get("width_mm") or raw_top - raw_bottom,
                 "rotation": angle,
                 "x_mm": x,
                 "y_mm": y,
                 "geometry": _serialize_shape(_translated(profiles[angle], x, y)),
-            })
+            }
+            if any(polygon.get("contour_paths") for polygon in record["geometry"]):
+                left, bottom = origins[record["id"], angle]
+                entry["contour_paths"] = placed_contour_paths(record["geometry"], record["scale_mm_per_unit"],
+                                                              angle, x - left, y - bottom)
+            entries.append(entry)
         component_area += sheet_area
         layouts.append({
             "sheet_number": index + 1,
@@ -356,6 +412,10 @@ def nest_parts(records, config):
             "sheet_width_mm": width,
             "material": config["material"],
             "thickness_mm": config["thickness_mm"],
+            "geometry_tolerance_mm": geometry_tolerance,
+            "sheet_margin_mm": config.get("sheet_margin_mm", 0),
+            "kerf_mm": config.get("kerf_mm", 0),
+            "part_clearance_mm": config.get("spacing_mm", 5),
             "placed_count": len(entries),
             "utilization_percent": round(sheet_area / (length * width) * 100, 2),
             "scrap_percent": round((1 - sheet_area / (length * width)) * 100, 2),
@@ -376,31 +436,33 @@ def nest_parts(records, config):
     }
 
 
-def validate_layout(layouts, spacing_mm=0):
+def validate_layout(layouts, spacing_mm=0, kerf_mm=0, sheet_margin_mm=0):
+    clearance, margin = manufacturing_offsets(spacing_mm, kerf_mm, sheet_margin_mm)
     for layout in layouts:
+        tolerance = layout.get("geometry_tolerance_mm", 0)
+        minimum_gap = clearance + 2 * tolerance
+        edge_offset = margin + tolerance
         sheet_length = layout["sheet_length_mm"]
         sheet_width = layout["sheet_width_mm"]
         items = layout["parts"]
         shapes = []
         for item in items:
             current_parts = [Polygon(part["outer"], part.get("holes", [])) for part in item["geometry"]]
-            from shapely.ops import unary_union
-
             current = unary_union(current_parts)
+            if current.is_empty or not current.is_valid:
+                raise NestingError(f"Part {item['part_number']} has an invalid placed contour.")
             min_x, min_y, max_x, max_y = current.bounds
-            if min_x < -1e-6 or min_y < -1e-6 or max_x > sheet_length + 1e-6 or max_y > sheet_width + 1e-6:
-                raise NestingError(f"Part {item['part_number']} lies outside sheet {layout['sheet_number']}.")
+            if (min(min_x, min_y) < edge_offset - 1e-6 or max_x > sheet_length - edge_offset + 1e-6
+                    or max_y > sheet_width - edge_offset + 1e-6):
+                raise NestingError(f"Part {item['part_number']} crosses the cutting boundary of sheet {layout['sheet_number']}.")
             shapes.append(current)
         tree = STRtree(shapes)
         for index, current in enumerate(shapes):
             min_x, min_y, max_x, max_y = current.bounds
-            area = box(min_x - spacing_mm, min_y - spacing_mm, max_x + spacing_mm, max_y + spacing_mm)
+            area = box(min_x - minimum_gap, min_y - minimum_gap, max_x + minimum_gap, max_y + minimum_gap)
             for prior_index in tree.query(area):
                 if prior_index >= index:
                     continue
                 prior = shapes[prior_index]
-                distance = current.distance(prior)
-                if distance + 1e-6 < spacing_mm or (
-                    spacing_mm <= 1e-7 and current.relate_pattern(prior, "T********")
-                ):
+                if not _separated(current, prior, minimum_gap):
                     raise NestingError(f"Parts {items[index]['part_number']} and {items[prior_index]['part_number']} violate the required spacing.")
