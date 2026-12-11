@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#142d39">
+  <title>CAD Nesting Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <main class="main-content">
+      <header class="topbar">
+        <h1>CAD Nesting Studio</h1>
+        <label id="job-history" class="job-history hidden">Saved jobs <select id="job-select" class="job-select"></select></label>
+      </header>
+
+      <section class="upload-panel panel" id="workspace">
+        <div class="section-heading">
+          <div><h2>Upload drawings</h2><p class="section-description">Choose a ZIP containing PDF or DXF drawings.</p></div>
+        </div>
+        <div class="upload-row">
+          <label class="drop-area" id="drop-area" for="zip-file">
+            <input id="zip-file" type="file" accept=".zip,application/zip" aria-label="Choose ZIP archive">
+            <span><strong id="upload-title">Choose or drop a ZIP file</strong><small id="upload-subtitle"></small></span>
+          </label>
+          <button class="button button-primary" id="upload-button" disabled>Upload and process</button>
+        </div>
+        <div class="upload-progress hidden" id="upload-progress">
+          <div class="progress-label"><span id="upload-progress-label">Uploading archive</span><span id="upload-progress-value">0%</span></div>
+          <div class="progress-track"><div id="upload-progress-fill"></div></div>
+        </div>
+        <div class="notice hidden" id="notice" role="status"></div>
+      </section>
+
+      <section class="job-panel panel hidden" id="job-panel">
+        <div class="section-heading job-heading">
+          <h2 id="job-name">Drawing package</h2>
+          <div class="job-actions">
+            <span class="status-pill" id="job-status">Queued</span>
+            <button class="button button-secondary hidden" id="retry-button">Retry failed files</button>
+            <button class="button button-secondary hidden" id="delete-job-button">Delete job</button>
+          </div>
+        </div>
+        <p id="processing-label" class="section-description" role="status"></p>
+        <progress class="processing-track" id="processing-progress" aria-label="Drawing processing progress" max="100"></progress>
+        <p id="current-file" class="section-description hidden"></p>
+      </section>
+
+      <section class="content-grid hidden" id="drawing-area">
+        <div class="panel table-panel">
+          <div class="section-heading">
+            <h2>Review drawings</h2>
+            <input class="search-input" id="drawing-search" type="search" aria-label="Search drawings" placeholder="Search drawings">
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th>Drawing</th><th>Material / thickness</th><th>Quantity</th>
+              </tr></thead>
+              <tbody id="drawing-rows"></tbody>
+            </table>
+          </div>
+          <div class="table-footer"><span id="table-count">0 drawings</span><div class="pagination"><button id="prev-page" aria-label="Previous page">‹</button><span id="page-label">1 / 1</span><button id="next-page" aria-label="Next page">›</button></div></div>
+        </div>
+        <section class="panel preview-panel" aria-labelledby="preview-title">
+          <div class="section-heading"><h2 id="preview-title">Drawing details</h2><a class="button button-secondary hidden" id="source-download" download>Original drawing</a></div>
+          <div class="drawing-preview" id="drawing-preview"><p>Select a drawing to inspect its outline and details.</p></div>
+          <p class="preview-meta" id="preview-meta"></p>
+          <div class="review-flags" id="review-flags"></div>
+          <form class="review-form hidden" id="review-form">
+            <label>Material<input name="material" maxlength="255"></label>
+            <label>Thickness (mm)<input name="thickness_mm" type="number" min="0.000001" step="any"></label>
+            <label>Quantity<input name="quantity" type="number" min="1" step="1"></label>
+            <label>Scale (mm per drawing unit)<input name="scale_mm_per_unit" type="number" min="0.000001" step="any"></label>
+            <details class="review-options">
+              <summary>Part name and dimensions</summary>
+              <div class="review-form">
+                <label>Part number<input name="part_number" maxlength="255"></label>
+                <label>Component name<input name="component_name" maxlength="255"></label>
+                <label>Length (mm)<input name="length_mm" type="number" min="0.000001" step="any"></label>
+                <label>Width (mm)<input name="width_mm" type="number" min="0.000001" step="any"></label>
+              </div>
+            </details>
+            <label class="review-confirm"><input name="review_confirmed" type="checkbox"> I verified the outline and scale against the original drawing.</label>
+            <label class="review-confirm"><input name="exclude_from_nesting" type="checkbox"> Exclude this drawing from nesting</label>
+            <button class="button button-primary" type="submit">Save drawing</button>
+          </form>
+          <div class="notice hidden" id="review-notice" role="status"></div>
+        </section>
+      </section>
+
+      <section class="panel nesting-panel hidden" id="nesting">
+        <div class="section-heading">
+          <div><h2>Generate sheets</h2><p class="section-description">Parts need a verified outline and scale, quantity, material, and thickness.</p></div>
+        </div>
+        <form id="nest-form">
+          <p class="section-description">Each part gets its own sheets. Copies of the same part share a sheet when space allows.</p>
+          <div class="config-grid">
+            <label>Sheet length (mm)<input name="sheet_length_mm" type="number" min="1" max="100000" step="any" value="3000" required></label>
+            <label>Sheet width (mm)<input name="sheet_width_mm" type="number" min="1" max="100000" step="any" value="1500" required></label>
+            <label>Part spacing (mm)<input name="spacing_mm" type="number" min="0" max="1000" step="any" value="5" required></label>
+          </div>
+          <details class="nest-options">
+            <summary>Material and rotation options</summary>
+            <label class="group-option"><input id="all-groups" name="all_groups" type="checkbox" checked> Include all materials and thicknesses</label>
+            <div id="manual-group" class="config-grid hidden">
+              <label>Material<input name="material" type="text" required disabled></label>
+              <label>Thickness (mm)<input name="thickness_mm" type="number" min="0.000001" max="1000" step="any" required disabled></label>
+            </div>
+            <fieldset><legend>Allowed rotations</legend>
+              <label class="check-label"><input type="checkbox" name="rotation" value="0" checked>0°</label>
+              <label class="check-label"><input type="checkbox" name="rotation" value="90" checked>90°</label>
+              <label class="check-label"><input type="checkbox" name="rotation" value="180" checked>180°</label>
+              <label class="check-label"><input type="checkbox" name="rotation" value="270" checked>270°</label>
+            </fieldset>
+          </details>
+          <div class="nest-actions">
+            <button class="button button-primary" id="nest-button" type="submit" disabled>Generate production sheets</button>
+            <label>Preview scale for unitless DXFs (mm/unit)<input name="preview_dxf_scale" type="number" min="0.000001" step="any" value="1"></label>
+            <button class="button button-secondary" id="nest-preview-button" type="submit" formnovalidate disabled>Preview DXF layout</button>
+          </div>
+        </form>
+        <details class="nest-options" id="bulk-fill">
+          <summary>Set job defaults for missing details</summary>
+          <form id="bulk-fill-form">
+            <p class="section-description">Enter values that apply to every eligible drawing with that field blank. Complete DXFs with a valid closed profile are checked automatically.</p>
+            <div class="config-grid">
+              <label>Material<input name="material" type="text" maxlength="255" placeholder="e.g. Mild steel"></label>
+              <label>Unitless DXF scale (mm/unit)<input name="dxf_scale_mm_per_unit" type="number" min="0.000001" step="any" placeholder="1 for millimetres"></label>
+              <label>Thickness (mm)<input name="thickness_mm" type="number" min="0.000001" step="any"></label>
+              <label>Quantity<input name="quantity" type="number" min="1" step="1"></label>
+              <label>PDF scale (mm per point)<input name="pdf_scale_mm_per_unit" type="number" min="0.000001" step="any" placeholder="0.352778"></label>
+            </div>
+            <label class="group-option"><input name="confirm_reviewed" type="checkbox"> I have checked these drawings. Mark them as reviewed once all four details are present.</label>
+            <button type="submit" class="button button-secondary">Fill missing details</button>
+          </form>
+        </details>
+        <div class="notice hidden" id="nest-notice" role="status"></div>
+        <div class="excluded-list hidden" id="nest-errors"></div>
+      </section>
+
+      <section class="panel result-panel hidden" id="nesting-result">
+        <div class="section-heading">
+          <div><h2 id="sheet-preview-title">Sheet preview</h2><p class="section-description hidden" id="planning-note">Planning only. Unverified scale or material may be in use. PDF export is available from verified production sheets.</p></div>
+          <div class="preview-toolbar"><label>Sheet <select id="sheet-select"></select></label><button class="icon-button" id="zoom-out" title="Zoom out">−</button><button class="icon-button" id="zoom-in" title="Zoom in">+</button><button class="button button-secondary" id="fit-sheet">Fit sheet</button><button class="button button-secondary" id="fit-parts">Fit parts</button></div>
+        </div>
+        <div class="result-grid">
+          <div class="nest-canvas-wrap" id="nest-canvas-wrap"><svg id="nest-svg" role="img" aria-label="Interactive nesting sheet"></svg></div>
+          <aside class="nest-summary">
+            <div class="utilization-card"><span>Selected sheet utilization</span><strong id="utilization-value">0%</strong><div class="utilization-track"><div id="utilization-fill"></div></div></div>
+            <div class="summary-list">
+              <div><span>Sheet parts</span><strong id="sheet-count">0</strong></div>
+              <div><span>Sheet part area</span><strong id="sheet-area">0 mm²</strong></div>
+              <div><span>Sheet unused area</span><strong id="sheet-waste">0 mm²</strong></div>
+              <div><span>Sheet scrap rate</span><strong id="sheet-scrap">0%</strong></div>
+              <div class="hidden" id="part-scrap-row"><span>Scrap across this part’s sheets</span><strong id="part-scrap">0%</strong></div>
+            </div>
+            <details class="nest-options result-totals">
+              <summary>Job totals</summary>
+              <div class="summary-list">
+                <div><span>Sheets required</span><strong id="summary-sheets">0</strong></div>
+                <div><span>Parts placed</span><strong id="summary-parts">0</strong></div>
+                <div><span>Placed area</span><strong id="summary-area">0 mm²</strong></div>
+                <div><span>Unused area</span><strong id="summary-waste">0 mm²</strong></div>
+                <div><span>Scrap rate</span><strong id="summary-scrap">0%</strong></div>
+              </div>
+            </details>
+            <div class="excluded-list hidden" id="excluded-list"></div>
+            <details class="nest-options result-totals hidden" id="references"></details>
+            <p class="drag-help">Drag a part to adjust its position. Layout validation prevents overlap and preserves required spacing.</p>
+          </aside>
+        </div>
+      </section>
+
+      <section class="panel export-panel hidden" id="exports">
+        <div class="section-heading">
+          <div><h2>Download PDFs</h2><p class="section-description">Print at actual size for 1:1 outlines.</p></div>
+          <a class="button button-primary" id="download-all" href="#" download>Download all sheets</a>
+        </div>
+        <div class="sheet-downloads" id="sheet-downloads"></div>
+      </section>
+    </main>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
