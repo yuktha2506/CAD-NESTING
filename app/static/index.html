@@ -94,7 +94,7 @@
           <div><h2>Generate sheets</h2><p class="section-description">Parts need a verified outline and scale, quantity, material, and thickness.</p></div>
         </div>
         <form id="nest-form">
-          <p class="section-description">Each part gets its own sheets. Copies of the same part share a sheet when space allows.</p>
+          <p class="section-description">Components of the same thickness and material share sheets. Extra sheets are added when the group needs more space.</p>
           <div class="config-grid">
             <label>Sheet length (mm)<input name="sheet_length_mm" type="number" min="1" max="100000" step="any" value="3000" required></label>
             <label>Sheet width (mm)<input name="sheet_width_mm" type="number" min="1" max="100000" step="any" value="1500" required></label>
@@ -153,7 +153,6 @@
               <div><span>Sheet part area</span><strong id="sheet-area">0 mm²</strong></div>
               <div><span>Sheet unused area</span><strong id="sheet-waste">0 mm²</strong></div>
               <div><span>Sheet scrap rate</span><strong id="sheet-scrap">0%</strong></div>
-              <div class="hidden" id="part-scrap-row"><span>Scrap across this part’s sheets</span><strong id="part-scrap">0%</strong></div>
             </div>
             <details class="nest-options result-totals">
               <summary>Job totals</summary>
