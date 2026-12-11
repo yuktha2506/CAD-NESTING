@@ -1,0 +1,791 @@
+import logging
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from datetime import datetime
+import mimetypes
+from pathlib import Path
+import shutil
+import stat
+from urllib.parse import quote
+from uuid import uuid4
+import zipfile
+
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from shapely import affinity
+from sqlalchemy import desc, func, select
+from sqlalchemy.orm import Session
+
+from app.config import MAX_UPLOAD_BYTES, STORAGE_DIR
+from app.db import Base, engine, get_db, lock_storage
+from app.dxf_review import accepts_automatic_review, can_set_dxf_defaults
+from app.job_metadata import (
+    ASSEMBLY_REFERENCE_FLAG, LEGACY_THICKNESS_SOURCE, SECTION_STOCK_FLAG, THICKNESS_SOURCE, drawing_folder, drawing_identity,
+)
+from app.models import Drawing, Job, NestingRun
+from app.nesting import NestingError, _serialize_shape, _shape_from_record, nest_parts, validate_layout
+from app.nesting_exclusions import MANUAL_REASON, blocking_flags, drawing_exclusion
+from app.pdf_export import generate_nesting_pdf
+from app.processing import (
+    ACTIVE_JOB_STATUSES, process_job, recover_interrupted_jobs, retry_failed_drawings, retryable_drawings, run_local_job,
+)
+
+logging.basicConfig(level=logging.INFO)
+STATIC_DIR = Path(__file__).parent / "static"
+LAYOUT_VERSION = 2
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with lock_storage():
+        Base.metadata.create_all(bind=engine)
+        recover_interrupted_jobs()
+        yield
+
+
+app = FastAPI(title="CAD Nesting Studio", version="1.0.0", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+class DrawingUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    part_number: str | None = Field(default=None, max_length=255)
+    component_name: str | None = Field(default=None, max_length=255)
+    length_mm: float | None = Field(default=None, gt=0)
+    width_mm: float | None = Field(default=None, gt=0)
+    thickness_mm: float | None = Field(default=None, gt=0)
+    quantity: int | None = Field(default=None, ge=1)
+    material: str | None = Field(default=None, max_length=255)
+    scale_mm_per_unit: float | None = Field(default=None, gt=0)
+    review_confirmed: bool | None = None
+    exclude_from_nesting: bool | None = None
+
+
+class NestingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sheet_length_mm: float = Field(gt=0, le=100000)
+    sheet_width_mm: float = Field(gt=0, le=100000)
+    thickness_mm: float | None = Field(default=None, gt=0, le=1000)
+    material: str | None = Field(default=None, min_length=1, max_length=255)
+    spacing_mm: float = Field(default=5, ge=0, le=1000)
+    rotations: list[int] = Field(default_factory=lambda: [0, 90, 180, 270])
+    all_groups: bool = False
+    planning_preview: bool = False
+    preview_dxf_scale: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def require_selected_group(self):
+        if self.planning_preview:
+            if self.preview_dxf_scale is None:
+                raise ValueError("Enter the scale to assume for unitless DXFs in the planning preview.")
+            self.all_groups = True
+            return self
+        if not self.all_groups and (self.material is None or self.thickness_mm is None):
+            raise ValueError("Select a material and thickness, or enable automatic grouping.")
+        if self.material is not None:
+            self.material = self.material.strip()
+            if not self.material:
+                raise ValueError("Material cannot be blank.")
+        return self
+
+
+class MovePartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sheet_number: int = Field(ge=1)
+    instance_id: str = Field(min_length=1)
+    x_mm: float = Field(ge=0)
+    y_mm: float = Field(ge=0)
+
+
+class DxfScaleUpdate(BaseModel):
+    scale_mm_per_unit: float = Field(gt=0, allow_inf_nan=False)
+
+
+class BulkFill(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    material: str | None = Field(default=None, min_length=1, max_length=255)
+    thickness_mm: float | None = Field(default=None, gt=0, le=1000, allow_inf_nan=False)
+    quantity: int | None = Field(default=None, ge=1, le=100000)
+    pdf_scale_mm_per_unit: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    dxf_scale_mm_per_unit: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    confirm_reviewed: bool = False
+
+    @model_validator(mode="after")
+    def needs_something(self):
+        if not self.confirm_reviewed and all(
+            value is None for value in (
+                self.material, self.thickness_mm, self.quantity, self.pdf_scale_mm_per_unit, self.dxf_scale_mm_per_unit,
+            )
+        ):
+            raise ValueError("Enter at least one value to fill, or choose to mark drawings as reviewed.")
+        return self
+
+
+def _drawing_json(item):
+    automatic = accepts_automatic_review(item)
+    return {
+        "id": item.id,
+        "source_name": item.source_name,
+        "extension": item.extension,
+        "status": item.status,
+        "part_number": item.part_number,
+        "component_name": item.component_name,
+        "length_mm": item.length_mm,
+        "width_mm": item.width_mm,
+        "thickness_mm": item.thickness_mm,
+        "quantity": item.quantity,
+        "material": item.material,
+        "units": item.units,
+        "scale_mm_per_unit": item.scale_mm_per_unit,
+        "review_flags": item.review_flags or [],
+        "review_confirmed": item.review_confirmed,
+        "automatic_review": automatic,
+        "requires_review": bool(blocking_flags(item.review_flags)) and not (item.review_confirmed or automatic),
+        "has_closed_geometry": bool(item.geometry),
+        "section_stock": SECTION_STOCK_FLAG in (item.review_flags or []),
+        "exclude_from_nesting": MANUAL_REASON in (item.review_flags or []),
+        "nesting_exclusion": drawing_exclusion(item.source_name, item.component_name, item.review_flags),
+        "preview_available": bool(item.preview_svg),
+        "extraction_error": item.extraction_error,
+        "duplicate_of": item.duplicate_of,
+        "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+    }
+
+
+def _job_json(job):
+    completed = job.processed_files + job.failed_files + job.unsupported_files
+    return {
+        "id": job.id,
+        "name": job.name,
+        "status": job.status,
+        "total_files": job.total_files,
+        "processed_files": job.processed_files,
+        "failed_files": job.failed_files,
+        "unsupported_files": job.unsupported_files,
+        "pending_files": job.pending_files,
+        "completed_files": completed,
+        "progress_percent": round(completed / job.total_files * 100, 1) if job.total_files else 0,
+        "error": job.error,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+    }
+
+
+def _get_job_or_404(db, job_id):
+    job = db.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job
+
+
+def _get_run_or_404(db, job_id, run_id):
+    run = db.query(NestingRun).filter(NestingRun.job_id == job_id, NestingRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Nesting run not found.")
+    if run.status != "complete":
+        raise HTTPException(status_code=409, detail="This nesting run is stale; generate a new layout before previewing or downloading.")
+    return run
+
+
+def _nest_by_material_group(records, config):
+    if not config["all_groups"]:
+        return nest_parts(records, config)
+    groups = {}
+    excluded = []
+    for record in records:
+        if record.get("status") == "unsupported":
+            excluded.append({
+                "drawing_id": record["id"],
+                "name": record.get("part_number") or record.get("source_name"),
+                "reason": "Unsupported file type; no component geometry was extracted.",
+            })
+            continue
+        if record.get("status") == "failed":
+            excluded.append({
+                "drawing_id": record["id"],
+                "name": record.get("part_number") or record.get("source_name"),
+                "reason": record.get("extraction_error") or "Drawing extraction failed.",
+            })
+            continue
+        material = record.get("material")
+        thickness = record.get("thickness_mm")
+        if not record.get("geometry"):
+            excluded.append({
+                "drawing_id": record["id"],
+                "name": record.get("part_number") or record.get("source_name"),
+                "reason": "No usable closed geometry was extracted.",
+            })
+            continue
+        missing = [
+            label for value, label in (
+                (material, "material"), (thickness, "thickness"), (record.get("quantity"), "quantity"),
+                (record.get("scale_mm_per_unit"), "scale"),
+            ) if value is None or value == ""
+        ]
+        if missing:
+            excluded.append({
+                "drawing_id": record["id"],
+                "name": record.get("part_number") or record.get("source_name"),
+                "reason": f"Missing {', '.join(missing)}.",
+            })
+            continue
+        key = (material.strip().casefold(), float(thickness))
+        groups.setdefault(key, (material.strip(), float(thickness), []))[2].append(record)
+
+    layouts = []
+    total_area = 0.0
+    component_area = 0.0
+    for material, thickness, group_records in groups.values():
+        group_config = {**config, "material": material, "thickness_mm": thickness, "all_groups": False}
+        group_layouts, group_excluded, group_summary = nest_parts(group_records, group_config)
+        for layout in group_layouts:
+            layout["sheet_number"] = len(layouts) + 1
+            layouts.append(layout)
+        excluded.extend(group_excluded)
+        total_area += group_summary["total_area_mm2"]
+        component_area += group_summary["component_area_mm2"]
+    summary = {
+        "sheet_count": len(layouts),
+        "placed_count": sum(layout["placed_count"] for layout in layouts),
+        "excluded_count": len(excluded),
+        "total_area_mm2": round(total_area, 2),
+        "component_area_mm2": round(component_area, 2),
+        "unused_area_mm2": round(total_area - component_area, 2),
+        "utilization_percent": round(component_area / total_area * 100, 2) if total_area else 0,
+        "scrap_percent": round((1 - component_area / total_area) * 100, 2) if total_area else 0,
+    }
+    return layouts, excluded, summary
+
+
+def _raw_bounds(geometry):
+    points = [point for part in (geometry or []) for point in part.get("outer", [])]
+    if not points:
+        return None
+    return (
+        max(point[0] for point in points) - min(point[0] for point in points),
+        max(point[1] for point in points) - min(point[1] for point in points),
+    )
+
+
+def _update_drawing(drawing, values):
+    requested_length = values.pop("length_mm", None) if "length_mm" in values else None
+    requested_width = values.pop("width_mm", None) if "width_mm" in values else None
+    requested_scale = values.get("scale_mm_per_unit")
+    bounds = _raw_bounds(drawing.geometry)
+    if (requested_length is not None or requested_width is not None) and not bounds:
+        raise HTTPException(status_code=422, detail="Cannot set physical dimensions without extracted closed geometry.")
+    old_scale = drawing.scale_mm_per_unit
+    scale_changed = "scale_mm_per_unit" in values and requested_scale != old_scale
+    length_changed = requested_length is not None and requested_length != drawing.length_mm
+    width_changed = requested_width is not None and requested_width != drawing.width_mm
+    scale = old_scale
+    if scale_changed and requested_scale is None:
+        if length_changed or width_changed:
+            raise HTTPException(status_code=422, detail="Clear the scale or enter a verified dimension.")
+        drawing.scale_mm_per_unit = None
+        drawing.length_mm = drawing.width_mm = None
+        drawing.review_confirmed = False
+    elif scale_changed:
+        if not bounds:
+            raise HTTPException(status_code=422, detail="Cannot set scale without closed geometry.")
+        scale = requested_scale
+        expected_length, expected_width = bounds[0] * scale, bounds[1] * scale
+        if length_changed and abs(requested_length - expected_length) > max(expected_length, 1) * 0.001:
+            raise HTTPException(status_code=422, detail="Length conflicts with the specified scale.")
+        if width_changed and abs(requested_width - expected_width) > max(expected_width, 1) * 0.001:
+            raise HTTPException(status_code=422, detail="Width conflicts with the specified scale.")
+        drawing.scale_mm_per_unit = scale
+        drawing.length_mm, drawing.width_mm = expected_length, expected_width
+    elif length_changed or width_changed:
+        if not bounds:
+            raise HTTPException(status_code=422, detail="Cannot set dimensions without closed geometry.")
+        scales = []
+        if length_changed and bounds[0]:
+            scales.append(requested_length / bounds[0])
+        if width_changed and bounds[1]:
+            scales.append(requested_width / bounds[1])
+        if len(scales) == 2 and abs(scales[0] - scales[1]) > max(scales) * 0.001:
+            raise HTTPException(status_code=422, detail="Length and width imply different scales; non-uniform geometry distortion is not allowed.")
+        scale = scales[0]
+        drawing.scale_mm_per_unit = scale
+        drawing.length_mm, drawing.width_mm = bounds[0] * scale, bounds[1] * scale
+    elif "scale_mm_per_unit" in values:
+        scale = requested_scale
+        drawing.scale_mm_per_unit = scale
+        if bounds and scale is not None:
+            drawing.length_mm, drawing.width_mm = bounds[0] * scale, bounds[1] * scale
+        elif scale is None:
+            drawing.length_mm = drawing.width_mm = None
+    for key, value in values.items():
+        if key == "scale_mm_per_unit":
+            continue
+        elif value is not None or key in ("material", "part_number", "component_name", "thickness_mm", "quantity"):
+            setattr(drawing, key, value.strip() if isinstance(value, str) else value)
+
+
+@app.get("/", response_class=FileResponse)
+def dashboard():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/api/jobs", status_code=202)
+async def upload_job(background_tasks: BackgroundTasks, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    filename = file.filename or "drawings.zip"
+    if Path(filename).suffix.lower() != ".zip":
+        raise HTTPException(status_code=415, detail="Upload a ZIP archive.")
+    job_id = str(uuid4())
+    job_dir = STORAGE_DIR / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = job_dir / "upload.zip"
+    written = 0
+    try:
+        with archive_path.open("wb") as target:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="ZIP exceeds the configured upload size limit.")
+                target.write(chunk)
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+
+    job = Job(id=job_id, name=Path(filename).name[:255], status="queued", archive_path=str(archive_path))
+    db.add(job)
+    db.commit()
+    background_tasks.add_task(run_local_job, process_job, job_id)
+    return {**_job_json(job), "execution_mode": "local"}
+
+
+@app.get("/api/jobs")
+def list_jobs(db: Session = Depends(get_db)):
+    jobs = db.query(Job).order_by(desc(Job.created_at)).limit(50).all()
+    return [_job_json(job) for job in jobs]
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str, db: Session = Depends(get_db)):
+    job = _get_job_or_404(db, job_id)
+    current = []
+    if job.status == "processing":
+        current = list(db.scalars(
+            select(Drawing.source_name).where(Drawing.job_id == job_id, Drawing.status == "processing")
+            .order_by(Drawing.archive_index)
+        ))
+    return {**_job_json(job), "current_file": current[0] if current else None, "current_files": current}
+
+
+@app.delete("/api/jobs/{job_id}", status_code=204)
+def delete_job(job_id: str, db: Session = Depends(get_db)):
+    job = _get_job_or_404(db, job_id)
+    if job.status in ACTIVE_JOB_STATUSES:
+        raise HTTPException(status_code=409, detail="A running job cannot be deleted.")
+    jobs_dir = (STORAGE_DIR / "jobs").resolve()
+    job_dir = (jobs_dir / job.id).resolve()
+    if job_dir.parent != jobs_dir:
+        raise HTTPException(status_code=500, detail="Job storage path is invalid.")
+    try:
+        if job_dir.exists():
+            shutil.rmtree(job_dir)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not remove job files: {exc}") from exc
+    db.delete(job)
+    db.commit()
+    return Response(status_code=204)
+
+
+@app.get("/api/jobs/{job_id}/drawings")
+def list_drawings(
+    job_id: str,
+    offset: int = 0,
+    limit: int = 1000,
+    updated_after: datetime | None = None,
+    db: Session = Depends(get_db),
+):
+    _get_job_or_404(db, job_id)
+    if offset < 0:
+        raise HTTPException(status_code=422, detail="Offset must be non-negative.")
+    limit = min(max(limit, 1), 1000)
+    query = db.query(Drawing).filter(Drawing.job_id == job_id)
+    if updated_after is not None:
+        query = query.filter(Drawing.updated_at > updated_after)
+        total = None
+        query = query.order_by(Drawing.updated_at, Drawing.id)
+    else:
+        total = query.count()
+        query = query.order_by(Drawing.source_name, Drawing.id)
+    items = query.offset(offset).limit(limit).all()
+    profile_names = db.scalars(select(Drawing.source_name).where(
+        Drawing.job_id == job_id, Drawing.extension == "dxf", Drawing.status.in_(("processed", "review")),
+        func.json_array_length(Drawing.geometry) > 0,
+    ))
+    profiles = {(drawing_folder(name), drawing_identity(name)) for name in profile_names}
+    rows = []
+    for item in items:
+        row = _drawing_json(item)
+        row["reference_only"] = item.extension == "pdf" and (
+            ASSEMBLY_REFERENCE_FLAG in (item.review_flags or [])
+            or (drawing_folder(item.source_name), drawing_identity(item.source_name)) in profiles
+        )
+        rows.append(row)
+    return {"total": total, "offset": offset, "limit": limit, "items": rows}
+
+
+@app.patch("/api/jobs/{job_id}/drawings/{drawing_id}")
+def update_drawing(job_id: str, drawing_id: str, update: DrawingUpdate, db: Session = Depends(get_db)):
+    drawing = db.query(Drawing).filter(Drawing.id == drawing_id, Drawing.job_id == job_id).first()
+    if not drawing:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+    values = update.model_dump(exclude_unset=True)
+    if values.get("review_confirmed") and not drawing.geometry:
+        raise HTTPException(status_code=422, detail="A closed outline is required before confirming this drawing.")
+    has_updates = bool(values)
+    manual_exclusion = values.pop("exclude_from_nesting", None)
+    try:
+        _update_drawing(drawing, values)
+        if "thickness_mm" in update.model_fields_set:
+            drawing.review_flags = [flag for flag in (drawing.review_flags or [])
+                                    if not flag.startswith((THICKNESS_SOURCE, LEGACY_THICKNESS_SOURCE))]
+        if manual_exclusion is not None:
+            flags = [flag for flag in (drawing.review_flags or []) if flag != MANUAL_REASON]
+            drawing.review_flags = [*flags, MANUAL_REASON] if manual_exclusion else flags
+    except HTTPException:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if has_updates:
+        db.query(NestingRun).filter(
+            NestingRun.job_id == job_id,
+            NestingRun.status == "complete",
+        ).update({"status": "stale"}, synchronize_session=False)
+    db.commit()
+    db.refresh(drawing)
+    return _drawing_json(drawing)
+
+
+@app.get("/api/jobs/{job_id}/drawings/{drawing_id}/preview")
+def drawing_preview(job_id: str, drawing_id: str, db: Session = Depends(get_db)):
+    drawing = db.query(Drawing).filter(Drawing.id == drawing_id, Drawing.job_id == job_id).first()
+    if not drawing:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+    if not drawing.preview_svg:
+        raise HTTPException(status_code=404, detail="No vector preview is available for this drawing.")
+    return StreamingResponse(iter([drawing.preview_svg]), media_type="image/svg+xml")
+
+
+@app.post("/api/jobs/{job_id}/dxf-scale")
+def set_unitless_dxf_scale(job_id: str, update: DxfScaleUpdate, db: Session = Depends(get_db)):
+    job = _get_job_or_404(db, job_id)
+    if job.status in ACTIVE_JOB_STATUSES:
+        raise HTTPException(status_code=409, detail="Wait for drawing processing to finish before applying a scale.")
+    drawings = db.query(Drawing).filter(
+        Drawing.job_id == job_id, Drawing.extension == "dxf",
+        Drawing.status.in_(("processed", "review")), Drawing.scale_mm_per_unit.is_(None),
+    )
+    updated = 0
+    for drawing in drawings:
+        if can_set_dxf_defaults(drawing):
+            _update_drawing(drawing, {"scale_mm_per_unit": update.scale_mm_per_unit, "review_confirmed": False})
+            updated += 1
+    if updated:
+        db.query(NestingRun).filter(NestingRun.job_id == job_id, NestingRun.status == "complete").update(
+            {"status": "stale"}, synchronize_session=False,
+        )
+    db.commit()
+    return {"updated": updated}
+
+
+@app.post("/api/jobs/{job_id}/bulk-fill")
+def bulk_fill_drawings(job_id: str, fill: BulkFill, db: Session = Depends(get_db)):
+    """Fill blank material, thickness, quantity and PDF scale across a job.
+
+    Only blank fields are filled; values already read from a drawing or entered by hand are kept.
+    Drawings excluded by name, boss or manual choice are skipped. With ``confirm_reviewed``, a drawing
+    is marked reviewed only once it has material, thickness, quantity, scale and an outline.
+    """
+    job = _get_job_or_404(db, job_id)
+    if job.status in ACTIVE_JOB_STATUSES:
+        raise HTTPException(status_code=409, detail="Wait for drawing processing to finish before filling details.")
+    counts = {"material": 0, "thickness": 0, "quantity": 0, "scale": 0, "confirmed": 0,
+              "skipped_excluded": 0, "still_incomplete": 0, "automatic": 0}
+    drawings = db.query(Drawing).filter(Drawing.job_id == job_id, Drawing.status.in_(("processed", "review")))
+    for drawing in drawings:
+        if not drawing.geometry:
+            continue
+        if (drawing_exclusion(drawing.source_name, drawing.component_name, drawing.review_flags)
+                or SECTION_STOCK_FLAG in (drawing.review_flags or [])):
+            counts["skipped_excluded"] += 1
+            continue
+        values = {}
+        if (fill.material or "").strip() and not (drawing.material or "").strip():
+            values["material"] = fill.material.strip()
+            counts["material"] += 1
+        if fill.quantity is not None and drawing.quantity is None:
+            values["quantity"] = fill.quantity
+            counts["quantity"] += 1
+        if drawing.scale_mm_per_unit is None:
+            scale = fill.dxf_scale_mm_per_unit if drawing.extension == "dxf" else (
+                fill.pdf_scale_mm_per_unit if drawing.units == "pdf_pt" else None
+            )
+            if scale is not None:
+                values["scale_mm_per_unit"] = scale
+                counts["scale"] += 1
+        if fill.thickness_mm is not None and drawing.thickness_mm is None:
+            values["thickness_mm"] = fill.thickness_mm
+            counts["thickness"] += 1
+        if values:
+            _update_drawing(drawing, dict(values))
+            if "thickness_mm" in values:
+                drawing.review_flags = [flag for flag in (drawing.review_flags or [])
+                                        if not flag.startswith((THICKNESS_SOURCE, LEGACY_THICKNESS_SOURCE))]
+        complete = all((drawing.material or "").strip() and v is not None for v in (
+            drawing.material, drawing.thickness_mm, drawing.quantity, drawing.scale_mm_per_unit))
+        if fill.confirm_reviewed:
+            if complete and not drawing.review_confirmed:
+                drawing.review_confirmed = True
+                counts["confirmed"] += 1
+            elif not complete:
+                counts["still_incomplete"] += 1
+        if accepts_automatic_review(drawing):
+            counts["automatic"] += 1
+    if any(counts[key] for key in ("material", "thickness", "quantity", "scale", "confirmed")):
+        db.query(NestingRun).filter(NestingRun.job_id == job_id, NestingRun.status == "complete").update(
+            {"status": "stale"}, synchronize_session=False,
+        )
+    db.commit()
+    return counts
+
+
+@app.get("/api/jobs/{job_id}/drawings/{drawing_id}/source")
+def download_source(job_id: str, drawing_id: str, db: Session = Depends(get_db)):
+    job = _get_job_or_404(db, job_id)
+    drawing = db.query(Drawing).filter(Drawing.id == drawing_id, Drawing.job_id == job_id).first()
+    if not drawing:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+    archive_path = Path(job.archive_path) if job.archive_path else None
+    if not archive_path or not archive_path.is_file() or drawing.archive_index is None:
+        raise HTTPException(status_code=404, detail="Original ZIP source is no longer available.")
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            info = archive.infolist()[drawing.archive_index]
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise HTTPException(status_code=404, detail="Symbolic-link archive members are not downloadable.")
+            source_name = drawing.source_name
+    except (OSError, zipfile.BadZipFile, IndexError) as exc:
+        raise HTTPException(status_code=410, detail=f"Original ZIP source could not be read: {exc}") from exc
+
+    def stream_member(archive_file, member_index):
+        with zipfile.ZipFile(archive_file) as archive:
+            with archive.open(archive.infolist()[member_index], "r") as source:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+
+    filename = Path(source_name).name or "source-drawing"
+    media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    archive_file = archive_path
+    member_index = drawing.archive_index
+
+    return StreamingResponse(
+        stream_member(archive_file, member_index),
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+@app.post("/api/jobs/{job_id}/retry", status_code=202)
+def retry_failed(job_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    job = _get_job_or_404(db, job_id)
+    if job.status in ACTIVE_JOB_STATUSES:
+        raise HTTPException(status_code=409, detail="Wait for the current processing attempt to finish before retrying.")
+    retryable_count = len(retryable_drawings(db, job))
+    if not retryable_count:
+        raise HTTPException(status_code=409, detail="No failed drawings have retained source files to retry.")
+    claimed = db.query(Job).filter(
+        Job.id == job_id, Job.status.notin_(ACTIVE_JOB_STATUSES),
+    ).update({"status": "queued", "error": None}, synchronize_session=False)
+    if not claimed:
+        raise HTTPException(status_code=409, detail="This job is no longer available for retry.")
+    db.query(NestingRun).filter(
+        NestingRun.job_id == job_id, NestingRun.status == "complete",
+    ).update({"status": "stale"}, synchronize_session=False)
+    db.commit()
+    background_tasks.add_task(run_local_job, retry_failed_drawings, job_id)
+    return {"job_id": job_id, "status": "retry_queued", "retryable_files": retryable_count, "execution_mode": "local"}
+
+
+@app.post("/api/jobs/{job_id}/nesting")
+def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get_db)):
+    job = _get_job_or_404(db, job_id)
+    if job.status in ACTIVE_JOB_STATUSES:
+        raise HTTPException(status_code=409, detail="Wait for drawing processing to finish before nesting.")
+    drawings = db.query(Drawing).filter(Drawing.job_id == job_id).all()
+    dxf_profiles = {
+        (drawing_folder(item.source_name), drawing_identity(item.source_name))
+        for item in drawings if item.extension == "dxf" and item.geometry and item.status in ("processed", "review")
+    }
+    references = {}
+    excluded_by_id = {}
+    for item in drawings:
+        if item.extension == "pdf":
+            reference = (
+                ASSEMBLY_REFERENCE_FLAG if ASSEMBLY_REFERENCE_FLAG in (item.review_flags or []) else
+                "The matching DXF supplies the cut profile."
+                if (drawing_folder(item.source_name), drawing_identity(item.source_name)) in dxf_profiles else None
+            )
+            if reference:
+                references[item.id] = {"drawing_id": item.id, "name": item.source_name, "reason": reference}
+                continue
+        reason = drawing_exclusion(item.source_name, item.component_name, item.review_flags)
+        if not reason and SECTION_STOCK_FLAG in (item.review_flags or []):
+            reason = SECTION_STOCK_FLAG
+        if reason:
+            excluded_by_id[item.id] = {"drawing_id": item.id, "name": item.source_name, "reason": reason}
+        elif config.planning_preview and item.extension != "dxf":
+            excluded_by_id[item.id] = {"drawing_id": item.id, "name": item.source_name,
+                                       "reason": "The planning preview uses DXF cut profiles."}
+    records = [
+        {
+            "id": item.id,
+            "source_name": item.source_name,
+            "part_number": item.part_number,
+            "component_name": item.component_name,
+            "length_mm": item.length_mm,
+            "width_mm": item.width_mm,
+            "thickness_mm": item.thickness_mm,
+            "quantity": item.quantity,
+            "material": item.material or ("Unspecified material" if config.planning_preview else None),
+            "scale_mm_per_unit": item.scale_mm_per_unit or (config.preview_dxf_scale if config.planning_preview else None),
+            "geometry": item.geometry,
+            "status": item.status,
+            "review_flags": item.review_flags,
+            "review_confirmed": item.review_confirmed or config.planning_preview or accepts_automatic_review(item),
+            "extraction_error": item.extraction_error,
+        }
+        for item in drawings if item.id not in excluded_by_id and item.id not in references
+    ]
+    try:
+        layouts, excluded, summary = _nest_by_material_group(records, config.model_dump())
+        excluded.extend(excluded_by_id.values())
+        summary["excluded_count"] = len(excluded)
+        if not layouts:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": (
+                    "No DXF parts fit this planning preview. Check the sheet size and missing fields."
+                    if config.planning_preview else
+                    "No parts are ready for these production sheets. Check the missing fields below or use the planning preview."
+                ), "excluded": excluded, "references": list(references.values())},
+            )
+        validate_layout(layouts, config.spacing_mm)
+    except NestingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    summary["excluded"] = excluded
+    summary["references"] = list(references.values())
+    summary["reference_count"] = len(references)
+    if config.planning_preview:
+        return {"status": "preview", "layouts": layouts, "summary": summary}
+    run = NestingRun(
+        id=str(uuid4()),
+        job_id=job_id,
+        config={**config.model_dump(), "layout_version": LAYOUT_VERSION},
+        layouts=layouts,
+        summary=summary,
+    )
+    db.add(run)
+    db.commit()
+    return {"id": run.id, "status": run.status, "layouts": layouts, "summary": summary}
+
+
+@app.get("/api/jobs/{job_id}/nesting/latest")
+def latest_nesting(job_id: str, db: Session = Depends(get_db)):
+    _get_job_or_404(db, job_id)
+    run = db.query(NestingRun).filter(NestingRun.job_id == job_id).order_by(desc(NestingRun.created_at)).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="No nesting run has been created.")
+    if run.status != "complete":
+        raise HTTPException(status_code=409, detail="Drawing data changed after the last nest; generate a fresh layout.")
+    if run.config.get("layout_version") != LAYOUT_VERSION:
+        raise HTTPException(status_code=409, detail="Generate production sheets to update this job to one part per sheet.")
+    return {"id": run.id, "status": run.status, "layouts": run.layouts, "summary": run.summary, "config": run.config}
+
+
+@app.get("/api/jobs/{job_id}/nesting/{run_id}/pdf")
+def combined_nesting_pdf(job_id: str, run_id: str, db: Session = Depends(get_db)):
+    run = _get_run_or_404(db, job_id, run_id)
+    try:
+        content = generate_nesting_pdf(run.layouts, run.summary)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return StreamingResponse(content, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="nesting-{job_id}.pdf"'
+    })
+
+
+@app.get("/api/jobs/{job_id}/nesting/{run_id}/sheets/{sheet_number}/pdf")
+def sheet_nesting_pdf(job_id: str, run_id: str, sheet_number: int, db: Session = Depends(get_db)):
+    run = _get_run_or_404(db, job_id, run_id)
+    try:
+        content = generate_nesting_pdf(run.layouts, run.summary, sheet_number)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return StreamingResponse(content, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="nesting-{job_id}-sheet-{sheet_number}.pdf"'
+    })
+
+
+@app.get("/api/jobs/{job_id}/nesting/{run_id}")
+def get_nesting(job_id: str, run_id: str, db: Session = Depends(get_db)):
+    run = _get_run_or_404(db, job_id, run_id)
+    return {"id": run.id, "status": run.status, "layouts": run.layouts, "summary": run.summary, "config": run.config}
+
+
+@app.patch("/api/jobs/{job_id}/nesting/{run_id}/move")
+def move_nested_part(job_id: str, run_id: str, move: MovePartRequest, db: Session = Depends(get_db)):
+    run = _get_run_or_404(db, job_id, run_id)
+    layouts = deepcopy(run.layouts)
+    layout = next((item for item in layouts if item["sheet_number"] == move.sheet_number), None)
+    if not layout:
+        raise HTTPException(status_code=404, detail="Sheet not found in this nesting run.")
+    placed = next((item for item in layout["parts"] if item.get("instance_id") == move.instance_id), None)
+    if not placed:
+        raise HTTPException(status_code=404, detail="Part instance not found in this nesting run.")
+    drawing = db.query(Drawing).filter(Drawing.id == placed["drawing_id"], Drawing.job_id == job_id).first()
+    if not drawing:
+        raise HTTPException(status_code=404, detail="Source drawing for this part is unavailable.")
+    record = {
+        "id": drawing.id,
+        "source_name": drawing.source_name,
+        "geometry": drawing.geometry,
+        "scale_mm_per_unit": drawing.scale_mm_per_unit,
+    }
+    try:
+        shape = _shape_from_record(record)
+        shape = affinity.rotate(shape, placed["rotation"], origin=(0, 0), use_radians=False)
+        min_x, min_y, _, _ = shape.bounds
+        shape = affinity.translate(shape, xoff=move.x_mm - min_x, yoff=move.y_mm - min_y)
+        placed["geometry"] = _serialize_shape(shape)
+        placed["x_mm"] = move.x_mm
+        placed["y_mm"] = move.y_mm
+        validate_layout(layouts, run.config["spacing_mm"])
+    except NestingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    run.layouts = layouts
+    db.commit()
+    return {"id": run.id, "layouts": run.layouts, "summary": run.summary}
