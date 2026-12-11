@@ -14,6 +14,7 @@ from shapely.strtree import STRtree
 
 from app.boss_detection import page_has_raised_boss
 from app.config import DEFAULT_DXF_SCALE_MM_PER_UNIT, DEFAULT_MATERIAL
+from app.contours import arc_vertices, attach_source_curves, cubic_vertices
 from app.nesting_exclusions import BOSS_REASON, blocking_flags
 from app.title_block import confirm_scale, scale_from_title_block, title_material
 
@@ -35,6 +36,7 @@ DIMENSION_RE = re.compile(
 )
 MAX_PDF_PAGE_VECTOR_EDGES = 20_000
 MAX_PDF_RASTER_PIXELS = 5_000_000
+VECTOR_CURVE_REVIEW = "A vector contour could not be reproduced from its source curves."
 
 
 def _number(value):
@@ -257,6 +259,8 @@ def _extract_dxf(path, source_name):
             flags.append("DXF drawing units are missing or unsupported; set a verified scale before nesting.")
 
     segments = []
+    source_curves = []
+    tolerance = 0.005 / unit_factor if unit_factor else 0.001
     text_parts = []
     entities = list(modelspace)
     stack = list(entities)
@@ -291,8 +295,28 @@ def _extract_dxf(path, source_name):
         try:
             from ezdxf.path import make_path
 
-            tolerance = 0.05 / unit_factor if unit_factor else 0.001
-            vertices = [(point.x, point.y) for point in make_path(entity).flattening(distance=tolerance, segments=8)]
+            kind = entity.dxftype()
+            if kind in ("LWPOLYLINE", "POLYLINE") and entity.has_arc:
+                stack.extend(entity.virtual_entities())
+                continue
+            if kind in ("ARC", "CIRCLE") and abs(abs(entity.dxf.extrusion.z) - 1) < 1e-10:
+                center = entity.ocs().to_wcs(entity.dxf.center)
+                radius = entity.dxf.radius
+                if not math.isfinite(radius) or radius <= 0:
+                    raise ValueError("A DXF arc or circle has an invalid radius.")
+                start_angle = entity.dxf.start_angle if kind == "ARC" else 0
+                sweep = (entity.dxf.end_angle - start_angle) % 360 if kind == "ARC" else 360
+                if kind == "ARC" and math.isclose(sweep, 0):
+                    continue
+                if entity.dxf.extrusion.z < 0:
+                    start_angle, sweep = 180 - start_angle, -sweep
+                command = ["A", center.x, center.y, radius, start_angle % 360, sweep]
+                vertices = arc_vertices(*command[1:], tolerance)
+                source_curves.append((vertices, command))
+            else:
+                if kind in ("ARC", "CIRCLE", "SPLINE", "ELLIPSE"):
+                    flags.append(VECTOR_CURVE_REVIEW)
+                vertices = [(point.x, point.y) for point in make_path(entity).flattening(distance=tolerance, segments=8)]
             if len(vertices) >= 2:
                 if math.dist(vertices[0], vertices[-1]) > 1e-6:
                     kind = entity.dxftype()
@@ -316,6 +340,8 @@ def _extract_dxf(path, source_name):
         flags.append("Multiple separate closed outlines found; confirm they all belong to this component.")
 
     geometry = _polygons_to_geometry(polygon_list)
+    if attach_source_curves(geometry, source_curves, tolerance, snapped=repaired):
+        flags.append(VECTOR_CURVE_REVIEW)
     metadata = _metadata("\n".join(text_parts), source_name)
     if DEFAULT_MATERIAL and not metadata["material"]:
         metadata["material"] = DEFAULT_MATERIAL
@@ -340,7 +366,7 @@ def _extract_dxf(path, source_name):
     }
 
 
-def _drawing_segments(drawing):
+def _drawing_segments(drawing, curves=None):
     segments = []
     for item in drawing.get("items", []):
         kind = item[0]
@@ -352,26 +378,24 @@ def _drawing_segments(drawing):
             segments.append(LineString([(rect.x0, rect.y0), (rect.x1, rect.y0), (rect.x1, rect.y1), (rect.x0, rect.y1), (rect.x0, rect.y0)]))
         elif kind == "qu":
             quad = item[1]
-            points = [(point.x, point.y) for point in quad]
+            points = [(point.x, point.y) for point in (quad.ul, quad.ur, quad.lr, quad.ll)]
             segments.append(LineString(points + [points[0]]))
         elif kind == "c":
-            start, control1, control2, end = item[1:]
-            points = []
-            for index in range(17):
-                t = index / 16
-                u = 1 - t
-                x = u**3 * start.x + 3 * u**2 * t * control1.x + 3 * u * t**2 * control2.x + t**3 * end.x
-                y = u**3 * start.y + 3 * u**2 * t * control1.y + 3 * u * t**2 * control2.y + t**3 * end.y
-                points.append((x, y))
-            if math.dist(points[0], points[-1]) <= 1e-3:
-                points[-1] = points[0]
+            start, control1, control2, end = [(point.x, point.y) for point in item[1:]]
+            points = cubic_vertices(start, control1, control2, end, .002)
+            if curves is not None:
+                curves.append((points, ["C", *control1, *control2, *end]))
             segments.append(LineString(points))
     return segments
 
 
 def _extract_pdf_document(document, source_name):
     text_parts = []
-    polygon_list = []
+    polygon_count = 0
+    best_geometry = []
+    best_area = 0.0
+    best_is_raster = False
+    best_curve_issue = False
     flags = []
     title_scale = None      # (mm per point, (drawing, real), confirmed by printed dimensions)
     title_grade = None
@@ -383,7 +407,11 @@ def _extract_pdf_document(document, source_name):
         dense = edge_count > MAX_PDF_PAGE_VECTOR_EDGES
         if dense:
             flags.append(f"Page {page.number + 1} has dense vector artwork; any outline from this page is approximate.")
-        page_segments = [] if dense else [segment for drawing in drawings for segment in _drawing_segments(drawing)]
+        source_curves = []
+        page_segments = [] if dense else [
+            segment for drawing in drawings if drawing.get("type") in ("s", "fs")
+            for segment in _drawing_segments(drawing, source_curves)
+        ]
         # Filled shapes are text glyphs and arrowheads; only stroked line work forms the views.
         line_work = None
         try:
@@ -413,6 +441,8 @@ def _extract_pdf_document(document, source_name):
                 logger.warning("Title block could not be read for %s", source_name, exc_info=True)
         del drawings
         page_polygons = []
+        repaired = False
+        raster = False
         if page_segments:
             page_segments = [
                 LineString([(x, page.rect.height - y) for x, y in segment.coords])
@@ -435,10 +465,23 @@ def _extract_pdf_document(document, source_name):
                 raster_polygons = _raster_pdf_outlines(page)
                 if raster_polygons:
                     page_polygons = raster_polygons
-                    flags.append("Raster-derived outline is approximate; verify it in the preview before nesting.")
+                    raster = True
             except (ImportError, RuntimeError, OSError) as exc:
                 flags.append(f"Raster outline detection was unavailable: {exc}")
-        polygon_list.extend(page_polygons)
+        polygon_count += len(page_polygons)
+        if page_polygons:
+            largest = max(page_polygons, key=lambda item: item.area)
+            if not best_geometry or (best_is_raster and not raster) or (best_is_raster == raster and largest.area > best_area):
+                best_area = largest.area
+                best_is_raster = raster
+                best_geometry = _polygons_to_geometry([largest])
+                flipped_curves = [
+                    ([(x, page.rect.height - y) for x, y in vertices],
+                     ["C", command[1], page.rect.height - command[2], command[3], page.rect.height - command[4],
+                      command[5], page.rect.height - command[6]])
+                    for vertices, command in source_curves
+                ] if not raster else []
+                best_curve_issue = attach_source_curves(best_geometry, flipped_curves, .002, snapped=repaired)
     text = "\n".join(text_parts)
     if not text.strip():
         try:
@@ -450,12 +493,16 @@ def _extract_pdf_document(document, source_name):
         except (ImportError, RuntimeError, OSError) as exc:
             flags.append(f"PDF has no extractable text; OCR unavailable: {exc}")
 
-    if not polygon_list:
+    if not best_geometry:
         flags.append("No usable closed component outline was found. A closed profile is needed for nesting.")
-    if len(polygon_list) > 1:
+    if polygon_count > 1:
         flags.append("Multiple closed outlines found; confirm the selected component boundaries.")
+    if best_is_raster:
+        flags.append("Raster-derived outline is approximate; available for drawing review.")
+    if best_curve_issue:
+        flags.append(VECTOR_CURVE_REVIEW)
 
-    geometry = _polygons_to_geometry([max(polygon_list, key=lambda item: item.area)]) if polygon_list else []
+    geometry = best_geometry
     metadata = _metadata(text, source_name)
     metadata["units"] = "pdf_pt"
     metadata["scale_mm_per_unit"] = None
