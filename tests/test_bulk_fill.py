@@ -2,10 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
-
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-
 from app.db import Base
 from app.main import BulkFill, NestingConfig, _drawing_json, bulk_fill_drawings, create_nesting
 from app.models import Drawing, Job
