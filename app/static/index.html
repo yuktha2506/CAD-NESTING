@@ -94,10 +94,20 @@
           <div><h2>Generate sheets</h2><p class="section-description">Parts need a verified outline and scale, quantity, material, and thickness.</p></div>
         </div>
         <form id="nest-form">
-          <p class="section-description">Components of the same thickness and material share sheets. Extra sheets are added when the group needs more space.</p>
+          <p class="section-description" id="width-help">Auto chooses a width of 1500, 1800, 2000 or 2500 mm for each thickness. It keeps parts together on one sheet when possible.</p>
           <div class="config-grid">
-            <label>Sheet length (mm)<input name="sheet_length_mm" type="number" min="1" max="100000" step="any" value="3000" required></label>
-            <label>Sheet width (mm)<input name="sheet_width_mm" type="number" min="1" max="100000" step="any" value="1500" required></label>
+            <label>Sheet length (mm)<input name="sheet_length_mm" type="number" min="1" max="100000" step="any" value="6300" required></label>
+            <label>Sheet width (mm)
+              <select id="sheet-width" name="sheet_width_mm" aria-describedby="width-help">
+                <option value="auto" selected>Auto by thickness</option>
+                <option>1500</option>
+                <option>1800</option>
+                <option>2000</option>
+                <option>2500</option>
+                <option value="custom">Custom width</option>
+              </select>
+            </label>
+            <label id="custom-width" class="hidden">Custom width (mm)<input name="custom_width_mm" type="number" min="1" max="100000" step="any" required disabled></label>
             <label>Part clearance (mm)<input name="spacing_mm" type="number" min="0" max="1000" step="any" value="5" required></label>
             <label>Cutting kerf (mm)<input name="kerf_mm" type="number" min="0" max="100" step="any" value="0" required></label>
             <label>Sheet edge margin (mm)<input name="sheet_margin_mm" type="number" min="0" max="10000" step="any" value="0" required></label>
@@ -105,6 +115,8 @@
           <details class="nest-options">
             <summary>Material and rotation options</summary>
             <label class="group-option"><input id="all-groups" name="all_groups" type="checkbox" checked> Include all materials and thicknesses</label>
+            <label class="group-option"><input id="series-only" name="series_only" type="checkbox" checked> Nest only parts in the main part number's series</label>
+            <label class="extra-option">Main part number (leave blank to detect automatically)<input id="main-part-number" name="main_part_number" type="text" maxlength="255" placeholder="e.g. TC080-008-001"></label>
             <div id="manual-group" class="config-grid hidden">
               <label>Material<input name="material" type="text" required disabled></label>
               <label>Thickness (mm)<input name="thickness_mm" type="number" min="0.000001" max="1000" step="any" required disabled></label>
@@ -118,7 +130,7 @@
               <label class="check-label"><input type="checkbox" name="rotation" value="270" checked>270°</label>
               <label class="extra-option">Additional angles (°)<input name="additional_angles" type="text" placeholder="30, 45, 60"></label>
             </fieldset>
-            <label class="extra-option">Alternative stock sizes (mm)<input name="alternative_sizes" type="text" placeholder="2500 × 1250, 1500 × 1000"></label>
+            <label id="alternative-stock" class="extra-option hidden">Alternative stock sizes (mm)<input name="alternative_sizes" type="text" placeholder="2500 × 1250, 1500 × 1000" disabled></label>
           </details>
           <div class="nest-actions">
             <button class="button button-primary" id="nest-button" type="submit" disabled>Generate production sheets</button>
@@ -155,6 +167,7 @@
           <aside class="nest-summary">
             <div class="utilization-card"><span>Selected sheet utilization</span><strong id="utilization-value">0%</strong><div class="utilization-track"><div id="utilization-fill"></div></div></div>
             <div class="summary-list">
+              <div><span>Stock size</span><strong id="sheet-size"></strong></div>
               <div><span>Sheet parts</span><strong id="sheet-count">0</strong></div>
               <div><span>Sheet part area</span><strong id="sheet-area">0 mm²</strong></div>
               <div><span>Sheet unused area</span><strong id="sheet-waste">0 mm²</strong></div>
@@ -198,6 +211,6 @@
         <div class="sheet-downloads" id="sheet-downloads"></div>
       </section>
     </main>
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v=width-validation-2" defer></script>
 </body>
 </html>
