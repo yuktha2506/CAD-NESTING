@@ -1,18 +1,21 @@
 import logging
 import re
 import zipfile
+from time import monotonic
 from collections import defaultdict
 from pathlib import PurePosixPath
 
 import pymupdf
 
 from app.db import SessionLocal
-from app.dxf_reference import reference_material, scale_from_reference_page
+from app.extraction import ASSUMED_DXF_SCALE_FLAG
+from app.dxf_reference import reference_material, reference_page_data, scale_from_reference_page
 from app.models import Drawing, Job, NestingRun
 from app.nesting_exclusions import MANUAL_REASON, blocking_flags, drawing_exclusion, non_sheet_reason
 
 
 logger = logging.getLogger(__name__)
+REFERENCE_SCAN_SECONDS = 120
 PLATE = re.compile(r"(?<![\w./-])(\d+(?:[.,]\d+)?)\s*MM[ _-]*(?:PLATE|PLT|SHEET|SHT)\b", re.I)
 PLATE_LABEL = re.compile(r"\b(?:PLATE|PLT|SHEET|SHT)\s+(\d+(?:[.,]\d+)?)\s*MM\b", re.I)
 SECTION = re.compile(r"(?<![\w./-])(?:\d+(?:[.,]\d+)?\s*[X×]\s*){1,2}(\d+(?:[.,]\d+)?)\s*(?:MM)?[ _-]*(?:SHS|RHS|CHS|HFS|BOX)\b", re.I)
@@ -24,6 +27,10 @@ PART = re.compile(r"[A-Z0-9]+(?:[-.][A-Z0-9]+)+", re.I)
 BOM_PART = re.compile(r"(?=[A-Z0-9._-]*\d)[A-Z0-9][A-Z0-9._-]{3,}", re.I)
 REVISION = re.compile(r"[-_ ]+REV(?:ISION)?[-_ ]*([A-Z0-9]+)$", re.I)
 FORMAT = re.compile(r"[-_ ]+(?:DXF|PDF)(?=[-_ ]+REV|$)", re.I)
+
+
+def _has_assumed_scale(drawing):
+    return any(str(flag).startswith(ASSUMED_DXF_SCALE_FLAG) for flag in drawing.review_flags or [])
 
 
 def drawing_identity(name):
@@ -287,9 +294,14 @@ def refresh_dxf_references(job_id):
                 references[key].append(drawing)
 
     results = {}
+    page_cache = {}
+    started = monotonic()
     with zipfile.ZipFile(archive_path) as archive:
         members = archive.infolist()
         for drawing in drawings:
+            if monotonic() - started > REFERENCE_SCAN_SECONDS:
+                logger.warning("Reference check stopped after %s seconds for job %s", REFERENCE_SCAN_SECONDS, job_id)
+                break
             if (drawing.extension != "dxf" or not drawing.geometry
                     or SECTION_STOCK_FLAG in (drawing.review_flags or [])
                     or drawing_exclusion(drawing.source_name, drawing.component_name, drawing.review_flags)):
@@ -304,14 +316,16 @@ def refresh_dxf_references(job_id):
             if reason and reason != MANUAL_REASON:
                 results[drawing.id] = (source, None, None, reason)
                 continue
-            if drawing.material and drawing.scale_mm_per_unit is not None:
+            assumed = _has_assumed_scale(drawing)
+            if drawing.material and drawing.scale_mm_per_unit is not None and not assumed:
                 continue
             try:
                 member = members[pdf.archive_index]
                 if member.file_size > 64 * 1024 * 1024:
                     continue
                 materials, scales = set(), set()
-                measure = drawing.scale_mm_per_unit is None and len(drawing.geometry) == 1
+                cache = page_cache.setdefault(pdf.id, {})
+                measure = (drawing.scale_mm_per_unit is None or assumed) and len(drawing.geometry) == 1
                 with pymupdf.open(stream=archive.read(member), filetype="pdf") as document:
                     for page in document:
                         words = page.get_text("words")
@@ -320,7 +334,11 @@ def refresh_dxf_references(job_id):
                         material = reference_material(words, page.rect.height)
                         if material:
                             materials.add(material)
-                        scale = scale_from_reference_page(page, words, drawing.geometry) if measure else None
+                        scale = None
+                        if measure:
+                            if page.number not in cache:
+                                cache[page.number] = reference_page_data(page, words)
+                            scale = scale_from_reference_page(page, words, drawing.geometry, cache[page.number])
                         if scale:
                             scales.add(scale)
                 results[drawing.id] = (
@@ -346,8 +364,9 @@ def refresh_dxf_references(job_id):
                 drawing.material = material
                 notes.append(f"Info: Material specification read from {source}.")
                 counts["reference_material"] += 1
-            if drawing.scale_mm_per_unit is None and scale:
+            if scale and (drawing.scale_mm_per_unit is None or _has_assumed_scale(drawing)):
                 drawing.scale_mm_per_unit, drawing.length_mm, drawing.width_mm = scale
+                notes = [note for note in notes if not note.startswith(ASSUMED_DXF_SCALE_FLAG)]
                 notes.append(f"Info: DXF scale verified against two dimension lines in {source}.")
                 counts["reference_scale"] += 1
             if notes != (drawing.review_flags or []):
