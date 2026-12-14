@@ -1,5 +1,4 @@
 import unittest
-
 from app.nesting_exclusions import HARDWARE_REASON, HOSE_REASON, drawing_exclusion
 
 HOSE_CLAMPS = [
