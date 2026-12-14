@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 import zipfile
+from xml.etree import ElementTree
 
 import ezdxf
 import pymupdf as fitz
@@ -18,11 +19,12 @@ from shapely.geometry import Polygon
 from app import job_metadata, processing
 from app.db import Base
 from app.drawing_worker import DrawingWorker
+from app.excel_export import generate_nesting_excel
 from app.extraction import _fingerprint, extract_drawing
 from app.job_metadata import SECTION_STOCK_FLAG, _exclusion_for, _pdf_metadata, _stock_sizes, _values_for
 from app.main import NestingConfig, _nest_by_material_group, _update_drawing, create_nesting
 from app.models import Drawing, Job, NestingRun
-from app.nesting import nest_parts, validate_layout
+from app.nesting import NestingError, nest_parts, validate_layout
 from app.nesting_exclusions import HOSE_REASON
 from app.pdf_export import generate_nesting_pdf
 
@@ -206,6 +208,86 @@ class ExtractionTests(unittest.TestCase):
 
 
 class NestingTests(unittest.TestCase):
+    def test_stock_sizes_can_be_mixed_when_components_fit_different_sheets(self):
+        records = [self._record(name, [{"outer": [[0, 0], [x, 0], [x, y], [0, y], [0, 0]]}])
+                   for name, x, y in (("Strip", 90, 30), ("Plate", 50, 50))]
+        layouts, excluded, summary = _nest_by_material_group(records, {
+            "sheet_length_mm": 100, "sheet_width_mm": 40, "spacing_mm": 0, "rotations": [0],
+            "material": "Steel", "thickness_mm": 3, "all_groups": False,
+            "alternative_stock_sizes": [{"sheet_length_mm": 60, "sheet_width_mm": 60}],
+        })
+        self.assertFalse(excluded)
+        self.assertEqual(summary["placed_count"], 2)
+        self.assertEqual(summary["total_area_mm2"], 7600)
+        self.assertEqual({(sheet["sheet_length_mm"], sheet["sheet_width_mm"]) for sheet in layouts}, {(100, 40), (60, 60)})
+        validate_layout(layouts)
+
+    def test_arbitrary_rotation_margin_and_alternative_stock(self):
+        strip = [{"outer": [[0, 0], [100, 0], [100, 5], [0, 5], [0, 0]], "holes": []}]
+        layouts, excluded, summary = _nest_by_material_group([self._record("strip", strip)], {
+            "sheet_length_mm": 120, "sheet_width_mm": 120, "sheet_margin_mm": 1, "kerf_mm": .4,
+            "spacing_mm": 2, "rotations": [45], "material": "Steel", "thickness_mm": 3, "all_groups": False,
+            "alternative_stock_sizes": [{"sheet_length_mm": 77, "sheet_width_mm": 77}],
+        })
+        self.assertFalse(excluded)
+        self.assertEqual(layouts[0]["sheet_length_mm"], 77)
+        self.assertEqual(summary["total_area_mm2"], 77 * 77)
+        placed = layouts[0]["parts"][0]
+        self.assertEqual(placed["rotation"], 45)
+        self.assertEqual(placed["original_length_mm"], 100)
+        self.assertAlmostEqual(Polygon(placed["geometry"][0]["outer"]).area, 500)
+        validate_layout(layouts, 2, .4, 1)
+        with self.assertRaises(NestingError):
+            validate_layout(layouts, 2, .4, 2)
+
+    def test_dxf_and_pdf_curved_holes_survive_rotation_and_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dxf_path = Path(directory) / "ring.dxf"
+            dxf = ezdxf.new(units=4)
+            space = dxf.modelspace()
+            space.add_circle((35, 35), 30)
+            space.add_circle((35, 35), 15)
+            dxf.saveas(dxf_path)
+            pdf_path = Path(directory) / "ring.pdf"
+            pdf = canvas.Canvas(str(pdf_path), pagesize=(150, 150))
+            pdf.circle(65, 65, 30)
+            pdf.circle(65, 65, 15)
+            pdf.drawString(8, 8, "Ring")
+            pdf.save()
+
+            for path in (dxf_path, pdf_path):
+                with self.subTest(path=path.name):
+                    result = extract_drawing(path, path.name, path.suffix[1:])
+                    self.assertEqual(len(result["geometry"]), 1)
+                    self.assertEqual(len(result["geometry"][0]["contour_paths"]), 2)
+                    self.assertTrue(all(result["geometry"][0]["contour_paths"]))
+                    frame = self._record("Ring", result["geometry"])
+                    insert = self._record("Insert", [{
+                        "outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": [],
+                    }])
+                    layouts, excluded, summary = nest_parts([frame, insert], {
+                        "sheet_length_mm": 61, "sheet_width_mm": 61, "rotations": [25],
+                        "material": "Steel", "thickness_mm": 3, "spacing_mm": 1, "kerf_mm": .2,
+                    })
+                    self.assertFalse(excluded)
+                    self.assertEqual(summary["sheet_count"], 1)
+                    validate_layout(layouts, 1, .2)
+                    output = generate_nesting_pdf(layouts, summary)
+                    with fitz.open(stream=output.getvalue(), filetype="pdf") as document:
+                        self.assertTrue(any(item[0] == "c" for shape in document[0].get_drawings()
+                                            for item in shape["items"]))
+                        self.assertIn("60.00 x 60.00 mm", document[0].get_text())
+
+    def test_raster_geometry_stays_out_of_production_even_when_reviewed(self):
+        record = self._record("Raster", [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}])
+        record["review_confirmed"] = True
+        record["review_flags"] = ["Raster-derived outline is approximate; available for drawing review."]
+        _, excluded, summary = nest_parts([record], {
+            "sheet_length_mm": 100, "sheet_width_mm": 100, "material": "Steel", "thickness_mm": 3,
+        })
+        self.assertEqual(summary["placed_count"], 0)
+        self.assertIn("verified vector contour", excluded[0]["reason"])
+
     def test_planning_preview_uses_assumed_dxf_scale_without_saving_a_run(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
@@ -357,6 +439,69 @@ class NestingTests(unittest.TestCase):
         self.assertEqual(len(doc), 1)
         self.assertTrue(doc[0].get_drawings())
         doc.close()
+
+    def test_excel_and_merged_pdf_export_every_sheet_with_its_placed_quantity(self):
+        geometry = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
+        layouts, excluded, summary = nest_parts([self._record("AB-001", geometry, 3)], {
+            "sheet_length_mm": 20, "sheet_width_mm": 10, "material": "Steel", "thickness_mm": 3,
+            "spacing_mm": 0, "rotations": [0],
+        })
+        self.assertFalse(excluded)
+        spreadsheet = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        drawing = {"xdr": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"}
+        with zipfile.ZipFile(generate_nesting_excel(layouts)) as workbook:
+            parts = ElementTree.fromstring(workbook.read("xl/workbook.xml"))
+            self.assertEqual([sheet.get("name") for sheet in parts.findall("s:sheets/s:sheet", spreadsheet)],
+                             ["01 - 3 mm", "02 - 3 mm"])
+            for index, quantity in enumerate((2, 1), start=1):
+                sheet = ElementTree.fromstring(workbook.read(f"xl/worksheets/sheet{index}.xml"))
+                self.assertEqual(sheet.find(".//s:c[@r='E9']/s:v", spreadsheet).text, str(quantity))
+                self.assertEqual(sheet.find(".//s:c[@r='D9']/s:v", spreadsheet).text, "3")
+                images = ElementTree.fromstring(workbook.read(f"xl/drawings/drawing{index}.xml"))
+                self.assertEqual(len(images.findall(".//xdr:pic", drawing)), 2)
+        with fitz.open(stream=generate_nesting_pdf(layouts, summary).getvalue(), filetype="pdf") as document:
+            self.assertEqual(len(document), 2)
+            for index, page in enumerate(document, start=1):
+                text = page.get_text()
+                self.assertIn(f"Sheet {index} of 2", text)
+                self.assertIn("Drawing view", text)
+                self.assertIn("AB-001", text)
+
+    def test_pdf_scales_large_stock_and_continues_long_tables_on_a4(self):
+        geometry = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
+        layout = {
+            "sheet_number": 1, "sheet_length_mm": 3000, "sheet_width_mm": 1500, "material": "Steel",
+            "thickness_mm": 3, "placed_count": 25, "utilization_percent": 0.06, "unused_area_mm2": 4497500,
+            "parts": [{"drawing_id": str(i), "part_number": f"TEST-{i:02d}", "component_name": "", "geometry": geometry}
+                      for i in range(25)],
+        }
+        with fitz.open(stream=generate_nesting_pdf([layout], {}).getvalue(), filetype="pdf") as document:
+            self.assertEqual(len(document), 2)
+            for page in document:
+                self.assertAlmostEqual(page.rect.width / mm, 210, places=2)
+                self.assertAlmostEqual(page.rect.height / mm, 297, places=2)
+                self.assertIn("Quantity", page.get_text())
+            self.assertIn("Diagram scale", document[0].get_text())
+            self.assertIn("Parts continued", document[1].get_text())
+            self.assertIn("TEST-24", document[1].get_text())
+        with fitz.open(stream=generate_nesting_pdf([layout], {}, actual_size=True).getvalue(), filetype="pdf") as document:
+            self.assertEqual(len(document), 1)
+            self.assertAlmostEqual(document[0].rect.width / mm, 3030, places=2)
+
+    def test_half_turn_pairs_share_space_along_sloped_edges_with_kerf(self):
+        shape = [{"outer": [[0, 0], [100, 0], [100, 90], [0, 50], [0, 0]], "holes": []}]
+        record = self._record("Tapered", shape, 4)
+        config = {
+            "sheet_length_mm": 101, "sheet_width_mm": 292, "material": "Steel", "thickness_mm": 3,
+            "spacing_mm": 2, "kerf_mm": 1, "rotations": [0, 180],
+        }
+        layouts, excluded, summary = nest_parts([record], config)
+        self.assertFalse(excluded)
+        self.assertEqual(summary["sheet_count"], 1)
+        self.assertEqual(sorted(part["rotation"] for part in layouts[0]["parts"]), [0, 0, 180, 180])
+        validate_layout(layouts, 2, 1)
+        _, _, unrotated = nest_parts([record], {**config, "rotations": [0]})
+        self.assertEqual(unrotated["sheet_count"], 2)
 
     def test_auto_grouping_creates_separate_material_and_thickness_layouts(self):
         geometry = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
