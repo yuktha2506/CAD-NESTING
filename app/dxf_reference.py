@@ -1,6 +1,5 @@
 import math
 import re
-from itertools import combinations
 
 from app.boss_detection import arrow_tips
 from app.title_block import NUMBER, scale_from_title_block, title_material
@@ -8,6 +7,7 @@ from app.title_block import NUMBER, scale_from_title_block, title_material
 
 GRADE = re.compile(r"\b(?:S\d{3}[A-Z0-9]*|E\d{3}[A-Z0-9]*|YST\s*\d{3}|A36|"
                    r"(?:SS|AISI)\s*\d{3}[A-Z]*|MILD STEEL|STAINLESS STEEL|ALUMINIUM|ALUMINUM)\b", re.I)
+MAX_ALIGNED_ARROWS = 400
 DXF_SCALES = (0.001, 0.01, 0.1, 1.0, 10.0, 25.4, 100.0, 304.8, 1000.0)
 
 
@@ -47,9 +47,22 @@ def _dimension_measurements(words, arrows, page_height):
             if value >= 5:
                 numeric.append((word[:4], value))
     for axis in (0, 1):
-        aligned = [(tip, direction) for tip, direction, _ in arrows if abs(direction[axis]) > .98]
         across = 1 - axis
-        for (first, first_direction), (last, last_direction) in combinations(aligned, 2):
+        aligned = sorted(((tip, direction) for tip, direction, _ in arrows if abs(direction[axis]) > .98),
+                         key=lambda item: item[0][across])
+
+        if len(aligned) > MAX_ALIGNED_ARROWS:
+            continue  # dense artwork, not dimension lines; pairing it would take far too long
+
+        def candidate_pairs():
+            # Only arrows on the same dimension line (same cross coordinate) can pair up.
+            for index, first in enumerate(aligned):
+                for last in aligned[index + 1:]:
+                    if last[0][across] - first[0][across] > 1.2:
+                        break
+                    yield first, last
+
+        for (first, first_direction), (last, last_direction) in candidate_pairs():
             if first_direction[axis] * last_direction[axis] > 0 or abs(first[across] - last[across]) > 1.2:
                 continue
             low, high = sorted((first[axis], last[axis]))
@@ -72,11 +85,18 @@ def page_reference(page, words, measure=True):
     return material, reference_dimensions(words, arrow_tips(page.get_drawings(), width), height, scale[0])
 
 
-def scale_from_reference_page(page, words, geometry):
+def reference_page_data(page, words):
+    """Dimension measurements and title-block scale of a PDF page (the costly part, so callers can cache it)."""
+    numeric = sum(1 for word in words if NUMBER.fullmatch(word[4]))
+    measurements = [] if numeric < 2 else list(_dimension_measurements(
+        words, arrow_tips(page.get_drawings(), page.rect.width), page.rect.height))
+    return measurements, scale_from_title_block(words, page.rect.width, page.rect.height)
+
+
+def scale_from_reference_page(page, words, geometry, data=None):
     if len(geometry or []) != 1:
         return None
-    measurements = list(_dimension_measurements(words, arrow_tips(page.get_drawings(), page.rect.width), page.rect.height))
-    title = scale_from_title_block(words, page.rect.width, page.rect.height)
+    measurements, title = data or reference_page_data(page, words)
     if title:
         dimensions = tuple({value for index, value, scale in measurements
                             if index == axis and math.isclose(scale, title[0], rel_tol=.015)}
