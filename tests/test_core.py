@@ -386,6 +386,112 @@ class NestingTests(unittest.TestCase):
         self.assertEqual(summary["placed_count"], 0)
         self.assertIn("does not fit", excluded[0]["reason"])
 
+    def test_timeout_fallback_does_not_use_clearance_as_stock(self):
+        from unittest.mock import patch
+        from app.nesting import PackingTimeout
+
+        strip = self._record("strip", [{"outer": [[0, 0], [49, 0], [49, 20], [0, 20], [0, 0]]}], 2)
+        config = dict(sheet_length_mm=100, sheet_width_mm=20, thickness_mm=3, material="Steel",
+                      spacing_mm=5, rotations=[0])
+        with patch("app.nesting._compact_layout", side_effect=PackingTimeout()):
+            for length, count in ((100, 2), (103, 1)):
+                layouts, excluded, summary = nest_parts([strip], {**config, "sheet_length_mm": length})
+                self.assertFalse(excluded)
+                self.assertEqual(summary["sheet_count"], count)
+                validate_layout(layouts, 5)
+
+    def test_full_length_strips_keep_parallel_rows_and_real_outline(self):
+        outline = [[0, 0], [3000, 0], [3000, 240], [1500, 240], [1500, 200],
+                   [1400, 200], [1400, 240], [0, 240], [0, 0]]
+        path = [["M", 0, 0], *[["L", *point] for point in outline[1:]]]
+        strip = self._record("strip", [{"outer": outline, "holes": [], "contour_paths": [path],
+                                        "chord_error_units": .00116}], 6)
+        config = dict(sheet_length_mm=3000, sheet_width_mm=1500, thickness_mm=3, material="Steel",
+                      spacing_mm=5, free_rotation=True)
+        layouts, excluded, summary = nest_parts([strip], config)
+        self.assertFalse(excluded)
+        self.assertEqual((summary["sheet_count"], summary["placed_count"]), (1, 6))
+        for part in layouts[0]["parts"]:
+            self.assertEqual(part["rotation"] % 180, 0)
+            self.assertAlmostEqual(part["x_mm"], 0)
+            self.assertEqual(len(part["geometry"][0]["outer"]), len(outline))
+        validate_layout(layouts, 5)
+        for changes in ({"kerf_mm": .2}, {"sheet_margin_mm": .1}):
+            _, excluded, _ = nest_parts([strip], {**config, **changes, "free_rotation": False})
+            self.assertEqual(len(excluded), 1)
+        path[2] = ["C", 3000.001, 60, 3000.001, 180, 3000, 240]
+        _, excluded, _ = nest_parts([strip], {**config, "free_rotation": False})
+        self.assertEqual(len(excluded), 1)
+
+    def test_sweep_covers_all_degrees_including_rectangles(self):
+        from app.nesting import free_rotation_angles
+        shape = Polygon([(0, 0), (100, 0), (100, 10), (0, 10)])
+        primary, extra = free_rotation_angles(shape, [0], 1)
+        self.assertTrue(set(range(360)).issubset(primary + extra))
+        primary, extra = free_rotation_angles(shape, [30], 7)
+        self.assertTrue(set(range(0, 360, 7)).issubset(primary + extra))
+
+    def test_gap_search_rotates_strip_into_diagonal_cutout(self):
+        from time import monotonic
+        from shapely import affinity
+        from shapely.geometry import box
+        from app.nesting import _fill_contour_gaps, _Footprints
+
+        opening = affinity.rotate(box(35, 90, 165, 110), 35)
+        frame = box(0, 0, 200, 200).difference(opening)
+        strip = box(0, 0, 110, 10)
+        rotated = affinity.rotate(strip, 35)
+        rotated = affinity.translate(rotated, -rotated.bounds[0], -rotated.bounds[1])
+        options = _Footprints([(0, strip, [])])
+        options.extra = ((35, rotated, []),)
+        parts = [("frame", {}, frame, 1, {0: frame}, _Footprints([(0, frame, [])])),
+                 ("strip", {}, strip, 1, {0: strip, 35: rotated}, options)]
+        layout = [[(0, 0, 0, 0)], [(1, 0, 0, 0)]]
+        result = _fill_contour_gaps(layout, parts, 2, 200, 200, monotonic() + 3)
+        self.assertEqual(len(result), 1)
+        _, angle, x, y = result[0][1]
+        self.assertEqual(angle, 35)
+        self.assertGreaterEqual(frame.distance(affinity.translate(rotated, x, y)), 2 - 1e-7)
+
+    def test_rectangular_strip_can_fit_diagonally_across_stock(self):
+        strip = self._record("strip", [{"outer": [[0, 0], [120, 0], [120, 10], [0, 10], [0, 0]]}])
+        config = dict(sheet_length_mm=94, sheet_width_mm=94, thickness_mm=3, material="Steel",
+                      spacing_mm=2, rotations=[0, 90], rotation_step_deg=5)
+        self.assertEqual(nest_parts([strip], config)[2]["placed_count"], 0)
+        layouts, excluded, _ = nest_parts([strip], {**config, "free_rotation": True})
+        self.assertFalse(excluded)
+        self.assertEqual(layouts[0]["parts"][0]["rotation"] % 90, 45)
+        validate_layout(layouts, 2)
+
+    def test_free_rotation_fits_a_diagonal_part_that_no_quarter_turn_can(self):
+        # A 130 x 20 strip drawn at 30 degrees has a ~118 x 77 bounding box: too tall for a 60 mm sheet
+        # at 0/90/180/270 degrees, but it fits once turned flat.
+        from math import cos, radians, sin
+        c, s_ = cos(radians(30)), sin(radians(30))
+        outline = [[x * c - y * s_, x * s_ + y * c] for x, y in ((0, 0), (130, 0), (130, 20), (0, 20), (0, 0))]
+        record = self._record("diagonal", [{"outer": outline, "holes": []}], 2)
+        config = {"sheet_length_mm": 150, "sheet_width_mm": 60, "thickness_mm": 3, "material": "Steel",
+                  "spacing_mm": 2, "rotations": [0, 90, 180, 270]}
+        _, excluded, _ = nest_parts([record], config)
+        self.assertEqual(len(excluded), 1)
+        layouts, excluded, summary = nest_parts([record], {**config, "free_rotation": True})
+        self.assertEqual(excluded, [])
+        self.assertEqual(summary["placed_count"], 2)
+        validate_layout(layouts, 2)
+        self.assertTrue(any(part["rotation"] % 90 for layout in layouts for part in layout["parts"]))
+
+    def test_free_rotation_never_needs_more_sheets_than_quarter_turns(self):
+        wedge = [{"outer": [[0, 0], [70, 0], [30, 40], [0, 40], [0, 0]], "holes": []}]
+        tag = [{"outer": [[0, 0], [25, 0], [10, 18], [0, 18], [0, 0]], "holes": []}]
+        records = [self._record("wedge", wedge, 9), self._record("tag", tag, 14)]
+        config = {"sheet_length_mm": 160, "sheet_width_mm": 100, "thickness_mm": 3, "material": "Steel",
+                  "spacing_mm": 3, "rotations": [0, 90, 180, 270]}
+        fixed_layouts, _, fixed = nest_parts(records, config)
+        free_layouts, _, free = nest_parts(records, {**config, "free_rotation": True})
+        self.assertEqual(free["placed_count"], fixed["placed_count"])
+        self.assertLessEqual(free["sheet_count"], fixed["sheet_count"])
+        validate_layout(free_layouts, 3)
+
     def test_internal_cutout_is_preserved_in_nested_geometry(self):
         geometry = [{
             "outer": [[0, 0], [60, 0], [60, 60], [0, 60], [0, 0]],
