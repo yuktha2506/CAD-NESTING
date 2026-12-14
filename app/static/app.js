@@ -353,6 +353,8 @@ async function runNesting(event) {
     kerf_mm: Number(form.get("kerf_mm")),
     sheet_margin_mm: Number(form.get("sheet_margin_mm")),
     rotations,
+    free_rotation: form.get("free_rotation") !== null,
+    rotation_step_deg: Number(form.get("rotation_step_deg")) || 5,
     alternative_stock_sizes: alternatives.map((size) => ({
       sheet_length_mm: Number(size[1]), sheet_width_mm: Number(size[2]),
     })),
@@ -477,7 +479,7 @@ function renderSheet(resetView = true) {
     const text = maxX - minX >= label.length * 5 && maxY - minY >= 12
       ? `<text class="part-label" x="${x}" y="${y}">${label}</text>` : "";
     const dimensions = part.original_length_mm && part.original_width_mm
-      ? ` · ${Number(part.original_length_mm).toFixed(2)} × ${Number(part.original_width_mm).toFixed(2)} mm · ${part.rotation}°` : "";
+      ? ` · ${Number(part.original_length_mm).toFixed(2)} × ${Number(part.original_width_mm).toFixed(2)} mm · ${Number(Number(part.rotation).toFixed(2))}°` : "";
     return `<g class="part-group" data-instance="${escapeHtml(part.instance_id)}" data-x="${part.x_mm}" data-y="${part.y_mm}"><title>${label}${dimensions}</title><path class="part-shape" d="${path}" fill-rule="evenodd"></path>${text}</g>`;
   }).join("");
   $("#utilization-value").textContent = `${layout.utilization_percent}%`;
@@ -511,6 +513,7 @@ function renderNesting() {
   if (!planning) {
     const exportBase = `/api/jobs/${state.jobId}/nesting/${result.id}`;
     $("#download-all").href = `${exportBase}/pdf`;
+    $("#download-actual-size").href = `${exportBase}/pdf?actual_size=true`;
     $("#download-excel").href = `${exportBase}/xlsx`;
   }
   $("#sheet-downloads").innerHTML = planning ? "" : result.layouts.map((layout) =>
