@@ -3,9 +3,10 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime
 import mimetypes
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import stat
+from time import monotonic
 from urllib.parse import quote
 from uuid import uuid4
 import zipfile
@@ -18,23 +19,27 @@ from shapely import affinity
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
-from app.config import MAX_UPLOAD_BYTES, STORAGE_DIR
+from app.config import MAX_NESTING_INSTANCES, MAX_UPLOAD_BYTES, NESTING_TIMEOUT_SECONDS, STORAGE_DIR
 from app.db import Base, engine, get_db, lock_storage
 from app.dxf_review import accepts_automatic_review, can_set_dxf_defaults
 from app.job_metadata import (
     ASSEMBLY_REFERENCE_FLAG, LEGACY_THICKNESS_SOURCE, SECTION_STOCK_FLAG, THICKNESS_SOURCE, drawing_folder, drawing_identity,
 )
 from app.models import Drawing, Job, NestingRun
-from app.nesting import NestingError, _serialize_shape, _shape_from_record, nest_parts, validate_layout
+from app.nesting import (
+    NestingError, PackingTimeout, _serialize_shape, _shape_from_record, manufacturing_offsets,
+    nest_parts, normalize_rotations, validate_layout,
+)
 from app.nesting_exclusions import MANUAL_REASON, blocking_flags, drawing_exclusion
 from app.pdf_export import generate_nesting_pdf
+from app.excel_export import generate_nesting_excel
 from app.processing import (
     ACTIVE_JOB_STATUSES, process_job, recover_interrupted_jobs, retry_failed_drawings, retryable_drawings, run_local_job,
 )
 
 logging.basicConfig(level=logging.INFO)
 STATIC_DIR = Path(__file__).parent / "static"
-LAYOUT_VERSION = 3
+LAYOUT_VERSION = 4
 
 
 @asynccontextmanager
@@ -64,21 +69,33 @@ class DrawingUpdate(BaseModel):
     exclude_from_nesting: bool | None = None
 
 
-class NestingConfig(BaseModel):
+class StockSize(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sheet_length_mm: float = Field(gt=0, le=100000, allow_inf_nan=False)
+    sheet_width_mm: float = Field(gt=0, le=100000, allow_inf_nan=False)
+
+
+class NestingConfig(StockSize):
     model_config = ConfigDict(extra="forbid")
 
-    sheet_length_mm: float = Field(gt=0, le=100000)
-    sheet_width_mm: float = Field(gt=0, le=100000)
     thickness_mm: float | None = Field(default=None, gt=0, le=1000)
     material: str | None = Field(default=None, min_length=1, max_length=255)
     spacing_mm: float = Field(default=5, ge=0, le=1000)
-    rotations: list[int] = Field(default_factory=lambda: [0, 90, 180, 270])
+    kerf_mm: float = Field(default=0, ge=0, le=100, allow_inf_nan=False)
+    sheet_margin_mm: float = Field(default=0, ge=0, le=10000, allow_inf_nan=False)
+    rotations: list[float] = Field(default_factory=lambda: [0, 90, 180, 270], min_length=1, max_length=36)
+    alternative_stock_sizes: list[StockSize] = Field(default_factory=list, max_length=4)
     all_groups: bool = False
     planning_preview: bool = False
     preview_dxf_scale: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def require_selected_group(self):
+        self.rotations = normalize_rotations(self.rotations)
+        _, margin = manufacturing_offsets(self.spacing_mm, self.kerf_mm, self.sheet_margin_mm)
+        options = [self, *self.alternative_stock_sizes]
+        if any(min(option.sheet_length_mm, option.sheet_width_mm) <= 2 * margin for option in options):
+            raise ValueError("Margins and kerf must leave usable area on each configured stock size.")
         if self.planning_preview:
             if self.preview_dxf_scale is None:
                 raise ValueError("Enter the scale to assume for unitless DXFs in the planning preview.")
@@ -192,9 +209,45 @@ def _get_run_or_404(db, job_id, run_id):
     return run
 
 
+def _revision_key(revision):
+    """Sortable key: numbers compare as numbers (2 < 10), letters alphabetically; no revision is lowest."""
+    if revision is None:
+        return (0, 0, "")
+    text = str(revision).strip().upper()
+    return (1, int(text), "") if text.isdigit() else (2, 0, text.rjust(8))
+
+
+def _superseded_revisions(items):
+    """Keep only the latest revision of each drawing, comparing files of the same type (DXF with DXF, PDF with PDF).
+
+    Revisions of one component are recognised by the same file name apart from ``REV-<n>``; the folder is
+    ignored so revisions stored in different folders are still matched.
+    """
+    latest = {}
+    for record in items:
+        name, revision = drawing_identity(record["source_name"])
+        key = (name, record.get("extension"))
+        if key not in latest or _revision_key(revision) > _revision_key(latest[key][0]):
+            latest[key] = (revision, record["source_name"])
+    superseded = {}
+    for record in items:
+        name, revision = drawing_identity(record["source_name"])
+        newest, newest_name = latest[(name, record.get("extension"))]
+        if _revision_key(revision) < _revision_key(newest):
+            superseded[record["id"]] = {
+                "drawing_id": record["id"],
+                "name": record.get("part_number") or record["source_name"],
+                "reason": f"Superseded by the latest revision {newest} ({PurePosixPath(newest_name.replace(chr(92), '/')).name}).",
+            }
+    return superseded
+
+
 def _nest_by_material_group(records, config):
+    config = {**config, "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS}
+    if sum(record.get("quantity") or 0 for record in records if record.get("geometry")) > MAX_NESTING_INSTANCES:
+        raise NestingError(f"This job exceeds the configured limit of {MAX_NESTING_INSTANCES} component instances.")
     if not config["all_groups"]:
-        return nest_parts(records, config)
+        return _nest_for_stock_options(records, config)
     groups = {}
     excluded = []
     for record in records:
@@ -234,15 +287,17 @@ def _nest_by_material_group(records, config):
                 "reason": f"Missing {', '.join(missing)}.",
             })
             continue
-        key = (material.strip().casefold(), float(thickness))
-        groups.setdefault(key, (material.strip(), float(thickness), []))[2].append(record)
+        # All parts of one thickness share sheets; a new sheet starts only when the stock is full.
+        groups.setdefault(float(thickness), (None, float(thickness), []))[2].append(record)
 
     layouts = []
     total_area = 0.0
     component_area = 0.0
-    for material, thickness, group_records in sorted(groups.values(), key=lambda group: (group[1], group[0].casefold())):
-        group_config = {**config, "material": material, "thickness_mm": thickness, "all_groups": False}
-        group_layouts, group_excluded, group_summary = nest_parts(group_records, group_config)
+    for material, thickness, group_records in sorted(groups.values(), key=lambda group: group[1]):
+        # Each material group gets its own time budget instead of sharing one for the whole job.
+        group_config = {**config, "material": material, "thickness_mm": thickness, "all_groups": False,
+                        "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS}
+        group_layouts, group_excluded, group_summary = _nest_for_stock_options(group_records, group_config)
         for layout in group_layouts:
             layout["sheet_number"] = len(layouts) + 1
             layouts.append(layout)
@@ -260,6 +315,79 @@ def _nest_by_material_group(records, config):
         "scrap_percent": round((1 - component_area / total_area) * 100, 2) if total_area else 0,
     }
     return layouts, excluded, summary
+
+
+def _nest_for_stock_options(records, config):
+    primary = (config["sheet_length_mm"], config["sheet_width_mm"])
+    sizes = [primary]
+    for option in config.get("alternative_stock_sizes", []):
+        size = (option["sheet_length_mm"], option["sheet_width_mm"])
+        if size not in sizes:
+            sizes.append(size)
+    if len(sizes) == 1:
+        return nest_parts(records, config)
+
+    best = None
+    candidates = []
+    for length, width in sizes:
+        try:
+            candidate = nest_parts(records, {**config, "sheet_length_mm": length, "sheet_width_mm": width,
+                                             "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS})
+        except PackingTimeout:
+            if best is None or not best[1][0]:
+                raise
+            break
+        _use_smaller_stock(candidate, sizes, config)
+        candidates.append(candidate)
+        layouts, _, summary = candidate
+        score = (-summary["placed_count"], summary["total_area_mm2"], len(layouts))
+        if best is None or score < best[0]:
+            best = score, candidate
+    layouts, excluded, summary = best[1]
+    missing = {item["drawing_id"] for item in excluded}
+    for other_layouts, _, _ in candidates:
+        if not missing:
+            break
+        placed_elsewhere = set()
+        for layout in other_layouts:
+            parts = [part for part in layout["parts"] if part["drawing_id"] in missing]
+            if parts:
+                placed_elsewhere.update(part["drawing_id"] for part in parts)
+                layouts.append({**layout, "sheet_number": len(layouts) + 1, "parts": parts, "placed_count": len(parts),
+                                "component_area_mm2": sum(part["area_mm2"] for part in parts)})
+        missing.difference_update(placed_elsewhere)
+    excluded = [item for item in excluded if item["drawing_id"] in missing]
+    summary.update(sheet_count=len(layouts), placed_count=sum(sheet["placed_count"] for sheet in layouts),
+                   excluded_count=len(excluded), component_area_mm2=round(sum(
+                       part["area_mm2"] for sheet in layouts for part in sheet["parts"]), 2))
+    result = layouts, excluded, summary
+    _use_smaller_stock(result, sizes, config)
+    return result
+
+
+def _use_smaller_stock(candidate, sizes, config):
+    layouts, _, summary = candidate
+    _, margin = manufacturing_offsets(config.get("spacing_mm", 5), config.get("kerf_mm", 0),
+                                       config.get("sheet_margin_mm", 0))
+    total_area = 0
+    for layout in layouts:
+        points = [point for part in layout["parts"] for polygon in part["geometry"] for point in polygon["outer"]]
+        offset = margin + layout["geometry_tolerance_mm"]
+        right, top = max(p[0] for p in points) + offset, max(p[1] for p in points) + offset
+        length, width = min(((l, w) for l, w in sizes if l + 1e-7 >= right and w + 1e-7 >= top),
+                            key=lambda size: size[0] * size[1],
+                            default=(layout["sheet_length_mm"], layout["sheet_width_mm"]))
+        area = length * width
+        used = sum(part["area_mm2"] for part in layout["parts"])
+        layout.update(sheet_length_mm=length, sheet_width_mm=width, component_area_mm2=round(used, 2),
+                      unused_area_mm2=round(area - used, 2),
+                      utilization_percent=round(100 * used / area, 2), scrap_percent=round(100 * (1 - used / area), 2))
+        total_area += area
+    used = summary["component_area_mm2"]
+    if total_area:
+        summary.update(total_area_mm2=round(total_area, 2), unused_area_mm2=round(total_area - used, 2),
+                       utilization_percent=round(100 * used / total_area, 2),
+                       scrap_percent=round(100 * (1 - used / total_area), 2))
 
 
 def _raw_bounds(geometry):
@@ -660,6 +788,14 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
         elif config.planning_preview and item.extension != "dxf":
             excluded_by_id[item.id] = {"drawing_id": item.id, "name": item.source_name,
                                        "reason": "The planning preview uses DXF cut profiles."}
+    # Only the latest revision of each drawing is nested, even when that revision is excluded for another reason.
+    superseded = _superseded_revisions([
+        {"id": item.id, "source_name": item.source_name, "extension": item.extension,
+         "part_number": item.part_number} for item in drawings if item.status != "unsupported"
+    ])
+    for drawing_id, entry in superseded.items():
+        if drawing_id not in references:
+            excluded_by_id[drawing_id] = entry
     records = [
         {
             "id": item.id,
@@ -693,7 +829,7 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
                     "No parts are ready for these production sheets. Check the missing fields below or use the planning preview."
                 ), "excluded": excluded, "references": list(references.values())},
             )
-        validate_layout(layouts, config.spacing_mm)
+        validate_layout(layouts, config.spacing_mm, config.kerf_mm, config.sheet_margin_mm)
     except NestingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     summary["excluded"] = excluded
@@ -722,27 +858,38 @@ def latest_nesting(job_id: str, db: Session = Depends(get_db)):
     if run.status != "complete":
         raise HTTPException(status_code=409, detail="Drawing data changed after the last nest; generate a fresh layout.")
     if run.config.get("layout_version") != LAYOUT_VERSION:
-        raise HTTPException(status_code=409, detail="Generate production sheets to pack components together by stock thickness and material.")
+        raise HTTPException(status_code=409, detail="Generate production sheets to optimize this job with the updated contour placement.")
     return {"id": run.id, "status": run.status, "layouts": run.layouts, "summary": run.summary, "config": run.config}
 
 
 @app.get("/api/jobs/{job_id}/nesting/{run_id}/pdf")
-def combined_nesting_pdf(job_id: str, run_id: str, db: Session = Depends(get_db)):
+def combined_nesting_pdf(job_id: str, run_id: str, db: Session = Depends(get_db), actual_size: bool = False):
     run = _get_run_or_404(db, job_id, run_id)
     try:
-        content = generate_nesting_pdf(run.layouts, run.summary)
+        content = generate_nesting_pdf(run.layouts, run.summary, actual_size=actual_size)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return StreamingResponse(content, media_type="application/pdf", headers={
-        "Content-Disposition": f'attachment; filename="nesting-{job_id}.pdf"'
+        "Content-Disposition": f'attachment; filename="nesting-{job_id}{"-1to1" if actual_size else ""}.pdf"'
     })
 
 
-@app.get("/api/jobs/{job_id}/nesting/{run_id}/sheets/{sheet_number}/pdf")
-def sheet_nesting_pdf(job_id: str, run_id: str, sheet_number: int, db: Session = Depends(get_db)):
+@app.get("/api/jobs/{job_id}/nesting/{run_id}/xlsx")
+def combined_nesting_excel(job_id: str, run_id: str, db: Session = Depends(get_db)):
     run = _get_run_or_404(db, job_id, run_id)
     try:
-        content = generate_nesting_pdf(run.layouts, run.summary, sheet_number)
+        content = generate_nesting_excel(run.layouts)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return StreamingResponse(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="nesting-{job_id}.xlsx"'})
+
+
+@app.get("/api/jobs/{job_id}/nesting/{run_id}/sheets/{sheet_number}/pdf")
+def sheet_nesting_pdf(job_id: str, run_id: str, sheet_number: int, db: Session = Depends(get_db), actual_size: bool = False):
+    run = _get_run_or_404(db, job_id, run_id)
+    try:
+        content = generate_nesting_pdf(run.layouts, run.summary, sheet_number, actual_size=actual_size)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return StreamingResponse(content, media_type="application/pdf", headers={
@@ -781,9 +928,17 @@ def move_nested_part(job_id: str, run_id: str, move: MovePartRequest, db: Sessio
         min_x, min_y, _, _ = shape.bounds
         shape = affinity.translate(shape, xoff=move.x_mm - min_x, yoff=move.y_mm - min_y)
         placed["geometry"] = _serialize_shape(shape)
+        if placed.get("contour_paths"):
+            dx, dy = move.x_mm - placed["x_mm"], move.y_mm - placed["y_mm"]
+            for path in placed["contour_paths"]:
+                for command in path:
+                    for index in range(1, len(command), 2):
+                        command[index] += dx
+                        command[index + 1] += dy
         placed["x_mm"] = move.x_mm
         placed["y_mm"] = move.y_mm
-        validate_layout(layouts, run.config["spacing_mm"])
+        validate_layout(layouts, run.config["spacing_mm"], run.config.get("kerf_mm", 0),
+                        run.config.get("sheet_margin_mm", 0))
     except NestingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     run.layouts = layouts
