@@ -1,7 +1,5 @@
 import unittest
-
 from app.dxf_reference import reference_dimensions, reference_material, scale_for_profile
-
 
 class DxfReferenceTests(unittest.TestCase):
     def test_grade_comes_from_specification_cell(self):
