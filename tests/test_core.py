@@ -503,7 +503,7 @@ class NestingTests(unittest.TestCase):
         _, _, unrotated = nest_parts([record], {**config, "rotations": [0]})
         self.assertEqual(unrotated["sheet_count"], 2)
 
-    def test_auto_grouping_creates_separate_material_and_thickness_layouts(self):
+    def test_auto_grouping_shares_sheets_across_materials_of_the_same_thickness(self):
         geometry = [{"outer": [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], "holes": []}]
         steel = [self._record(f"steel-{index}", geometry) for index in range(4)]
         thicker_steel = self._record("thicker-steel", geometry)
@@ -523,10 +523,12 @@ class NestingTests(unittest.TestCase):
             },
         )
         self.assertFalse(excluded)
-        self.assertEqual(summary["sheet_count"], 3)
-        self.assertEqual({(item["material"], item["thickness_mm"]) for item in layouts}, {("Steel", 3), ("Steel", 6), ("Aluminum", 3)})
-        shared_sheet = next(sheet for sheet in layouts if (sheet["material"], sheet["thickness_mm"]) == ("Steel", 3))
-        self.assertEqual({part["drawing_id"] for part in shared_sheet["parts"]}, {record["id"] for record in steel})
+        self.assertEqual(summary["sheet_count"], 2)
+        self.assertEqual({item["thickness_mm"] for item in layouts}, {3, 6})
+        shared_sheet = next(sheet for sheet in layouts if sheet["thickness_mm"] == 3)
+        self.assertEqual({part["drawing_id"] for part in shared_sheet["parts"]},
+                         {record["id"] for record in [*steel, aluminum]})
+        self.assertEqual(shared_sheet["material"], "Aluminum / Steel")
         validate_layout(layouts, 2)
 
     def test_scale_edit_rescales_dimensions_without_distorting_outline(self):
@@ -732,3 +734,16 @@ class ScaleFallbackAndTimeoutTests(unittest.TestCase):
                 self.assertLessEqual(first.bounds[3], 100)
                 for other in sheet.shapes[i + 1:]:
                     self.assertGreaterEqual(first.distance(other), 5 - 1e-9)
+
+
+class RevisionTests(unittest.TestCase):
+    def test_only_the_latest_revision_of_each_drawing_is_kept(self):
+        from app.main import _superseded_revisions
+
+        names = ["A/P-001-DXF-REV-0.DXF", "B/P-001-DXF-REV-1.DXF", "B/P-001-DXF-REV-10.DXF", "A/P-001-REV-0.PDF",
+                 "A/P-002-DXF-REV-0.DXF", "A/P-003-DXF-REV-A.DXF", "A/P-003-DXF-REV-B.DXF"]
+        items = [{"id": str(i), "source_name": name, "extension": name.rsplit(".", 1)[1].lower(), "part_number": None}
+                 for i, name in enumerate(names)]
+        result = _superseded_revisions(items)
+        self.assertEqual(set(result), {"0", "1", "5"})
+        self.assertIn("REV-10", result["0"]["reason"] if False else result["1"]["reason"])
