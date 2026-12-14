@@ -1,11 +1,3 @@
-"""Detect plate-with-raised-boss drawings, which cannot be cut from flat sheet.
-
-A flat sheet part has a constant thickness. A drawing such as a plate with a
-turned or welded threaded boss shows a *stepped* side view (the plate plus a
-shorter block standing on it) and normally carries a thread note such as
-``THREAD M8X1-6H``. Both signals are required, so a flat plate that only has a
-tapped hole is still nested.
-"""
 import math
 import re
 
