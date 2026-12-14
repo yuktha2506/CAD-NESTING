@@ -2,7 +2,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-
 from app import extraction
 from app.extraction import extract_drawing
 from app.nesting_exclusions import blocking_flags
