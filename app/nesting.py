@@ -57,9 +57,9 @@ def _translated(shape, x, y):
     return affinity.translate(shape, xoff=x, yoff=y)
 
 
-def _separated(shape, other, clearance):
-    min_x, min_y, max_x, max_y = shape.bounds
-    x, y, right, top = other.bounds
+def _separated(shape, other, clearance, bounds=None, other_bounds=None):
+    min_x, min_y, max_x, max_y = bounds or shape.bounds
+    x, y, right, top = other_bounds or other.bounds
     dx, dy = max(x - max_x, min_x - right, 0), max(y - max_y, min_y - top, 0)
     if clearance <= 1e-7:
         return dx > 0 or dy > 0 or not shape.relate_pattern(other, "T********")
@@ -71,6 +71,7 @@ def _separated(shape, other, clearance):
 class PackedSheet:
     def __init__(self):
         self.shapes = []
+        self.bounds = []
         self.placements = []
         self.contact_points = []
         self.tree = None
@@ -81,7 +82,9 @@ class PackedSheet:
     def add(self, placement, shape, contacts):
         self.placements.append(placement)
         self.shapes.append(shape)
-        _, _, right, top = shape.bounds
+        shape_bounds = shape.bounds
+        self.bounds.append(shape_bounds)
+        right, top = shape_bounds[2:]
         self.used_length = max(self.used_length, right)
         self.used_width = max(self.used_width, top)
         self.area += shape.area
@@ -94,12 +97,16 @@ class PackedSheet:
 
 
 def _fits(shape, sheet, clearance):
-    min_x, min_y, max_x, max_y = shape.bounds
+    bounds = shape.bounds
+    min_x, min_y, max_x, max_y = bounds
+    shapes, boxes = sheet.shapes, sheet.bounds
     if sheet.tree is not None:
         query = box(min_x - clearance, min_y - clearance, max_x + clearance, max_y + clearance)
-        if any(not _separated(shape, sheet.shapes[int(index)], clearance) for index in sheet.tree.query(query)):
+        if any(not _separated(shape, shapes[i], clearance, bounds, boxes[i])
+               for i in map(int, sheet.tree.query(query))):
             return False
-    return all(_separated(shape, other, clearance) for other in sheet.shapes[sheet.indexed_count:])
+    return all(_separated(shape, shapes[i], clearance, bounds, boxes[i])
+               for i in range(sheet.indexed_count, len(shapes)))
 
 
 def _contact_points(shape):
@@ -356,20 +363,59 @@ def _interlock_adjacent(sheets, parts, patterns_by_part, clearance, deadline):
                     break
 
 
+def _shelf_layout(parts, order, clearance, length, width):
+    """Row-by-row layout on bounding boxes. It always completes, so a result is never lost to a timeout."""
+    sheets = []
+    sheet = None
+    x = y = row_height = 0.0
+    for part_index in order:
+        _, _, _, quantity, _, footprints = parts[part_index]
+        angle, shape, contacts = min(footprints, key=lambda item: (item[1].bounds[3], item[1].bounds[2]))
+        right, top = shape.bounds[2:]
+        for _ in range(quantity):
+            if sheet is not None and x + right > length + 1e-7:
+                x, y, row_height = 0.0, y + row_height + clearance, 0.0
+            if sheet is None or y + top > width + 1e-7:
+                sheet = PackedSheet()
+                sheets.append(sheet)
+                x = y = row_height = 0.0
+            sheet.add((part_index, angle, x, y), _translated(shape, x, y), contacts)
+            x += right + clearance
+            row_height = max(row_height, top)
+    return sheets
+
+
+def _first_layout(parts, order, clearance, length, width, deadline, search_limit):
+    """A complete layout, falling back to cheaper searches instead of failing on large or complex jobs."""
+    start = monotonic()
+    attempts = ((search_limit, start + .6 * (deadline - start)), (8, deadline))
+    for limit, attempt_deadline in attempts:
+        try:
+            return _compact_layout(parts, order, clearance, length, width, False, False, attempt_deadline, limit)
+        except PackingTimeout:
+            continue
+    return _shelf_layout(parts, order, clearance, length, width)
+
+
 def _pack_group(parts, clearance, length, width, deadline):
     if not parts:
         return []
     count = sum(part[3] for part in parts)
     order = list(range(len(parts)))
     search_limit = 40 if count > 160 else None
-    best = _compact_layout(parts, order, clearance, length, width, False, False, deadline, search_limit)
+    best = _first_layout(parts, order, clearance, length, width, deadline, search_limit)
 
     def score(sheets):
         return (len(sheets), round(sum(sheet.used_length * sheet.used_width for sheet in sheets), 6),
                 sum(sheet.used_length + sheet.used_width for sheet in sheets))
 
     # Keep a complete layout available while looking for improvements.
-    improvement_deadline = min(deadline - .5, monotonic() + 12)
+    # The first layout is already complete; spend only as long on improving it as the job size justifies,
+    # and very little when it already uses the fewest sheets the total part area allows.
+    total_area = sum(part[2].area * part[3] for part in parts)
+    lower_bound = max(1, ceil(total_area / (length * width)))
+    budget = 1.5 if len(best) <= lower_bound else min(12, 2 + .15 * count)
+    improvement_deadline = min(deadline - .5, monotonic() + budget)
     patterns_by_part = {}
     try:
         for index, part in enumerate(parts):
@@ -469,7 +515,7 @@ def nest_parts(records, config):
         if not record.get("material") or record.get("thickness_mm") is None:
             excluded.append({"drawing_id": record["id"], "name": name, "reason": "Material and thickness must be reviewed before nesting."})
             continue
-        if record["material"].strip().casefold() != str(config["material"]).strip().casefold():
+        if config.get("material") and record["material"].strip().casefold() != str(config["material"]).strip().casefold():
             excluded.append({"drawing_id": record["id"], "name": name, "reason": f'Material does not match selected sheet material "{config["material"]}".'})
             continue
         if abs(float(record["thickness_mm"]) - float(config["thickness_mm"])) > 1e-6:
@@ -531,9 +577,12 @@ def nest_parts(records, config):
     for index, sheet in enumerate(sheets):
         entries = []
         sheet_area = 0.0
+        sheet_materials = {}
         for part_index, angle, x, y in sheet:
             name, record, base_shape, quantity, profiles, _ = parts[part_index]
             instance_counts[part_index] += 1
+            sheet_materials.setdefault(" ".join(str(record.get("material") or "").split()).casefold(),
+                                       " ".join(str(record.get("material") or "").split()))
             sheet_area += base_shape.area
             x += margin
             y += margin
@@ -562,7 +611,7 @@ def nest_parts(records, config):
             "sheet_number": index + 1,
             "sheet_length_mm": length,
             "sheet_width_mm": width,
-            "material": config["material"],
+            "material": config["material"] or " / ".join(sorted(m for m in sheet_materials.values() if m)),
             "thickness_mm": config["thickness_mm"],
             "geometry_tolerance_mm": geometry_tolerance,
             "sheet_margin_mm": config.get("sheet_margin_mm", 0),
