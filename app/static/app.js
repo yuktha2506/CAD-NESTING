@@ -325,40 +325,67 @@ async function saveDrawing(event) {
   }
 }
 
+function updateStockInputs() {
+  const width = $("#sheet-width").value;
+  for (const [selector, show] of [["#custom-width", width === "custom"], ["#alternative-stock", width !== "auto"]]) {
+    const label = $(selector);
+    label.classList.toggle("hidden", !show);
+    label.querySelector("input").disabled = !show;
+  }
+}
+
 async function runNesting(event) {
   event.preventDefault();
   const jobId = state.jobId;
   const planning = event.submitter?.id === "nest-preview-button";
   if (planning) {
-    const inputs = ["sheet_length_mm", "sheet_width_mm", "spacing_mm", "kerf_mm", "sheet_margin_mm", "preview_dxf_scale"];
+    const inputs = ["sheet_length_mm", "custom_width_mm", "spacing_mm", "kerf_mm", "sheet_margin_mm", "preview_dxf_scale"];
     for (const field of inputs) {
       if (!event.currentTarget.elements[field].reportValidity()) return;
     }
   }
-  const form = new FormData($("#nest-form"));
-  const rotations = [...document.querySelectorAll('input[name="rotation"]:checked')].map((input) => Number(input.value));
-  rotations.push(...String(form.get("additional_angles")).split(/[,\s]+/).filter(Boolean).map(Number));
-  const stockSizes = String(form.get("alternative_sizes")).split(/[,\n]+/).map((value) => value.trim()).filter(Boolean);
+  const nestForm = $("#nest-form");
+  const form = new FormData(nestForm);
+  function fieldError(name, message) {
+    const input = nestForm.querySelector(`[name="${name}"]`);
+    input.closest("details").open = true;
+    input.focus();
+    showNotice($("#nest-notice"), message, "error");
+  }
+  const freeRotation = form.has("free_rotation");
+  const rotations = form.getAll("rotation").map(Number);
+  const additional = (form.get("additional_angles") || "").trim().replace(/°/g, " ");
+  rotations.push(...additional.split(/[,;\s]+/).filter(Boolean).map(Number));
+  if (!rotations.length && freeRotation) rotations.push(0, 90, 180, 270);
+  if (!rotations.length) {
+    return fieldError("rotation", "Select at least one rotation angle or enable free rotation.");
+  }
+  if (rotations.some((angle) => !Number.isFinite(angle)) || rotations.length > 36) {
+    return fieldError("additional_angles", "Use up to 36 numeric angles in total. Separate additional angles with commas, like 30, 45, 60.");
+  }
+  const width = form.get("sheet_width_mm");
+  const stockSizes = width === "auto" ? [] : (form.get("alternative_sizes") || "").split(/[,;\n]+/).map((value) => value.trim()).filter(Boolean);
   const alternatives = stockSizes.map((value) => value.match(/^(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)$/i));
-  if (alternatives.some((size) => !size) || !rotations.length || rotations.some((angle) => !Number.isFinite(angle))) {
-    showNotice($("#nest-notice"), "Enter numeric rotation angles and stock sizes in length × width format.", "error");
-    return;
+  if (alternatives.length > 4 || alternatives.some((size) => !size || !Number(size[1]) || !Number(size[2]))) {
+    return fieldError("alternative_sizes", "Enter up to four alternative sizes like 6300 × 1800, 6300 × 2000. Leave this field blank for a single stock size.");
   }
   const config = {
     sheet_length_mm: Number(form.get("sheet_length_mm")),
-    sheet_width_mm: Number(form.get("sheet_width_mm")),
+    sheet_width_mm: width === "auto" ? null : Number(width === "custom" ? form.get("custom_width_mm") : width),
     material: form.get("material") ? String(form.get("material")).trim() : null,
     thickness_mm: form.get("thickness_mm") ? Number(form.get("thickness_mm")) : null,
     spacing_mm: Number(form.get("spacing_mm")),
     kerf_mm: Number(form.get("kerf_mm")),
     sheet_margin_mm: Number(form.get("sheet_margin_mm")),
     rotations,
-    free_rotation: form.get("free_rotation") !== null,
+    free_rotation: freeRotation,
     rotation_step_deg: Number(form.get("rotation_step_deg")) || 5,
     alternative_stock_sizes: alternatives.map((size) => ({
       sheet_length_mm: Number(size[1]), sheet_width_mm: Number(size[2]),
     })),
     all_groups: $("#all-groups").checked,
+    series_only: $("#series-only").checked,
+    main_part_number: String(form.get("main_part_number") || "").trim() || null,
     planning_preview: planning,
     preview_dxf_scale: planning ? Number(form.get("preview_dxf_scale")) : null,
   };
@@ -485,6 +512,7 @@ function renderSheet(resetView = true) {
   $("#utilization-value").textContent = `${layout.utilization_percent}%`;
   $("#utilization-fill").style.width = `${Math.min(100, layout.utilization_percent)}%`;
   const sheetArea = length * width;
+  $("#sheet-size").textContent = `${length} × ${width} mm`;
   $("#sheet-count").textContent = layout.placed_count;
   $("#sheet-area").textContent = areaLabel(layout.component_area_mm2 ?? sheetArea - layout.unused_area_mm2);
   $("#sheet-waste").textContent = areaLabel(layout.unused_area_mm2);
@@ -517,7 +545,7 @@ function renderNesting() {
     $("#download-excel").href = `${exportBase}/xlsx`;
   }
   $("#sheet-downloads").innerHTML = planning ? "" : result.layouts.map((layout) =>
-    `<a href="/api/jobs/${state.jobId}/nesting/${result.id}/sheets/${layout.sheet_number}/pdf" download><strong>Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)}</strong><span>${layout.placed_count} parts · ${layout.utilization_percent}% utilized</span><b>↓</b></a>`).join("");
+    `<a href="/api/jobs/${state.jobId}/nesting/${result.id}/sheets/${layout.sheet_number}/pdf" download><strong>Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)}</strong><span>${layout.sheet_length_mm} × ${layout.sheet_width_mm} mm · ${layout.placed_count} parts · ${layout.utilization_percent}% utilized</span><b>↓</b></a>`).join("");
   renderExclusions($("#excluded-list"), summary.excluded || []);
   const references = summary.references || [];
   $("#references").classList.toggle("hidden", !references.length);
@@ -680,6 +708,8 @@ $("#review-form").addEventListener("submit", saveDrawing);
 $("#prev-page").addEventListener("click", () => { state.page = Math.max(1, state.page - 1); renderDrawingRows(); });
 $("#next-page").addEventListener("click", () => { state.page += 1; renderDrawingRows(); });
 $("#nest-form").addEventListener("submit", runNesting);
+$("#sheet-width").addEventListener("change", updateStockInputs);
+updateStockInputs();
 $("#bulk-fill-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const jobId = state.jobId;
