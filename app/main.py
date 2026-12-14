@@ -1,4 +1,6 @@
 import logging
+import os
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime
@@ -84,6 +86,8 @@ class NestingConfig(StockSize):
     kerf_mm: float = Field(default=0, ge=0, le=100, allow_inf_nan=False)
     sheet_margin_mm: float = Field(default=0, ge=0, le=10000, allow_inf_nan=False)
     rotations: list[float] = Field(default_factory=lambda: [0, 90, 180, 270], min_length=1, max_length=36)
+    free_rotation: bool = True
+    rotation_step_deg: float = Field(default=5, ge=1, le=90, allow_inf_nan=False)
     alternative_stock_sizes: list[StockSize] = Field(default_factory=list, max_length=4)
     all_groups: bool = False
     planning_preview: bool = False
@@ -242,6 +246,25 @@ def _superseded_revisions(items):
     return superseded
 
 
+def _nest_group_task(records, config):
+    """Nest one thickness group with its own time budget (runs in this or a worker process)."""
+    return _nest_for_stock_options(records, {**config, "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS})
+
+
+def _nest_groups(configs, record_groups):
+    """Nest every thickness group, in parallel worker processes when several CPU cores are available."""
+    workers = min(len(configs), os.cpu_count() or 1, 4)
+    if workers > 1:
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                return list(pool.map(_nest_group_task, record_groups, configs))
+        except PackingTimeout:
+            raise
+        except Exception:  # noqa: BLE001 - fall back to one process if workers cannot start or pickle data
+            logger.warning("Parallel nesting was unavailable; nesting groups one after another.", exc_info=True)
+    return [_nest_group_task(records, config) for records, config in zip(record_groups, configs)]
+
+
 def _nest_by_material_group(records, config):
     config = {**config, "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS}
     if sum(record.get("quantity") or 0 for record in records if record.get("geometry")) > MAX_NESTING_INSTANCES:
@@ -293,11 +316,11 @@ def _nest_by_material_group(records, config):
     layouts = []
     total_area = 0.0
     component_area = 0.0
-    for material, thickness, group_records in sorted(groups.values(), key=lambda group: group[1]):
-        # Each material group gets its own time budget instead of sharing one for the whole job.
-        group_config = {**config, "material": material, "thickness_mm": thickness, "all_groups": False,
-                        "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS}
-        group_layouts, group_excluded, group_summary = _nest_for_stock_options(group_records, group_config)
+    ordered = sorted(groups.values(), key=lambda group: group[1])
+    group_configs = [{**config, "material": material, "thickness_mm": thickness, "all_groups": False}
+                     for material, thickness, _ in ordered]
+    results = _nest_groups(group_configs, [group[2] for group in ordered])
+    for group_layouts, group_excluded, group_summary in results:
         for layout in group_layouts:
             layout["sheet_number"] = len(layouts) + 1
             layouts.append(layout)
