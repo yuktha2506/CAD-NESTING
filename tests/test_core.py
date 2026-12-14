@@ -431,6 +431,26 @@ class NestingTests(unittest.TestCase):
         primary, extra = free_rotation_angles(shape, [30], 7)
         self.assertTrue(set(range(0, 360, 7)).issubset(primary + extra))
 
+    def test_same_sheet_gap_search_turns_strip_into_open_notch(self):
+        from time import monotonic
+        from shapely.geometry import box
+        from app.nesting import _fill_contour_gaps, _Footprints, _translated
+
+        plate = box(0, 0, 100, 100).difference(box(40, 20, 60, 100))
+        strip, upright = box(0, 0, 70, 12), box(0, 0, 12, 70)
+        options = _Footprints([(0, strip, [])])
+        options.extra = ((90, upright, []),)
+        parts = [("plate", {}, plate, 1, {0: plate}, _Footprints([(0, plate, [])])),
+                 ("strip", {}, strip, 1, {0: strip, 90: upright}, options)]
+        layout = [[(0, 0, 0, 0), (1, 0, 0, 103)]]
+        result = _fill_contour_gaps(layout, parts, 3, 100, 120, monotonic() + 2)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(len(result[0]), 2)
+        _, angle, x, y = next(p for p in result[0] if p[0] == 1)
+        self.assertEqual(angle, 90)
+        self.assertLessEqual(y + 70, 100)
+        self.assertGreaterEqual(plate.distance(_translated(upright, x, y)), 3 - 1e-7)
+
     def test_gap_search_rotates_strip_into_diagonal_cutout(self):
         from time import monotonic
         from shapely import affinity
@@ -491,6 +511,21 @@ class NestingTests(unittest.TestCase):
         self.assertEqual(free["placed_count"], fixed["placed_count"])
         self.assertLessEqual(free["sheet_count"], fixed["sheet_count"])
         validate_layout(free_layouts, 3)
+
+    def test_free_rotation_fills_the_window_of_a_plate_before_opening_a_sheet(self):
+        frame = [{"outer": [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]],
+                  "holes": [[[20, 20], [80, 20], [80, 80], [20, 80], [20, 20]]]}]
+        # A 50 x 8 bar fits the 60 x 60 window only when it is turned off the sheet axes.
+        bar = [{"outer": [[0, 0], [50, 0], [50, 8], [0, 8], [0, 0]], "holes": []}]
+        layouts, excluded, summary = nest_parts(
+            [self._record("frame", frame), self._record("bar", bar, 3)],
+            {"sheet_length_mm": 104, "sheet_width_mm": 104, "thickness_mm": 3, "material": "Steel",
+             "spacing_mm": 2, "rotations": [0, 90, 180, 270], "free_rotation": True},
+        )
+        self.assertEqual(excluded, [])
+        self.assertEqual(summary["placed_count"], 4)
+        self.assertEqual(summary["sheet_count"], 1)
+        validate_layout(layouts, 2)
 
     def test_internal_cutout_is_preserved_in_nested_geometry(self):
         geometry = [{
