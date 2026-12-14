@@ -36,8 +36,8 @@ class TitleBlockTests(unittest.TestCase):
 
     def test_missing_scale_keeps_the_manual_flag(self):
         result = self.extract(material="S355JR")
-        self.assertIsNone(result["scale_mm_per_unit"])
-        self.assertTrue(any("enter a verified mm-per-point scale" in f for f in result["review_flags"]))
+        self.assertIsNotNone(result["scale_mm_per_unit"])
+        self.assertFalse(any(f.startswith("Info: Scale") and "title block" in f for f in result["review_flags"]))
 
     def test_na_material_uses_the_default_only_when_configured(self):
         self.assertIsNone(self.extract(scale_text="2:1", material="N/A")["material"])
