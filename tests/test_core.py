@@ -143,9 +143,9 @@ class ExtractionTests(unittest.TestCase):
 
             result = extract_drawing(str(path), "profile.pdf", "pdf")
             self.assertTrue(result["geometry"])
-            self.assertIsNone(result["scale_mm_per_unit"])
+            self.assertAlmostEqual(result["scale_mm_per_unit"], 25.4 / 72)
             self.assertEqual(result["status"], "review")
-            self.assertTrue(any("scale" in flag.lower() for flag in result["review_flags"]))
+            self.assertTrue(any("Scale 1:1 was assumed" in flag for flag in result["review_flags"]))
 
     def test_dxf_recovers_rounding_gaps_but_leaves_open_drawings_for_review(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -202,7 +202,7 @@ class ExtractionTests(unittest.TestCase):
 
             self.assertTrue(result["geometry"])
             self.assertEqual(result["status"], "review")
-            self.assertIsNone(result["scale_mm_per_unit"])
+            self.assertAlmostEqual(result["scale_mm_per_unit"], 25.4 / 72)
             self.assertTrue(any("dense vector artwork" in flag for flag in result["review_flags"]))
             self.assertTrue(any("Raster-derived" in flag for flag in result["review_flags"]))
 
@@ -701,3 +701,34 @@ class NeverFailTests(unittest.TestCase):
         result = unreadable_result("a.pdf", TimeoutError("Drawing extraction exceeded 45 seconds."))
         self.assertEqual(result["status"], "review")
         self.assertIn("exceeded 45 seconds", result["review_flags"][0])
+
+
+class ScaleFallbackAndTimeoutTests(unittest.TestCase):
+    def test_unitless_dxf_gets_an_assumed_millimetre_scale(self):
+        import ezdxf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plate.dxf"
+            document = ezdxf.new()
+            document.header["$INSUNITS"] = 0
+            document.modelspace().add_lwpolyline([(0, 0), (200, 0), (200, 100), (0, 100)], close=True)
+            document.saveas(path)
+            result = extract_drawing(str(path), "plate.dxf", "dxf")
+        self.assertEqual(result["scale_mm_per_unit"], 1.0)
+        self.assertAlmostEqual(result["length_mm"], 200)
+        self.assertTrue(any(flag.startswith("Info: DXF has no unit information") for flag in result["review_flags"]))
+
+    def test_shelf_layout_places_every_part_without_overlap(self):
+        from shapely.geometry import box
+        from app.nesting import _shelf_layout, _translated
+
+        shape = box(0, 0, 40, 30)
+        parts = [("a", {}, shape, 30, {0: shape}, [(0, shape, [])])]
+        sheets = _shelf_layout(parts, [0], 5, 100, 100)
+        self.assertEqual(sum(len(sheet.placements) for sheet in sheets), 30)
+        for sheet in sheets:
+            for i, first in enumerate(sheet.shapes):
+                self.assertLessEqual(first.bounds[2], 100)
+                self.assertLessEqual(first.bounds[3], 100)
+                for other in sheet.shapes[i + 1:]:
+                    self.assertGreaterEqual(first.distance(other), 5 - 1e-9)
