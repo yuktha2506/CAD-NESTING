@@ -16,7 +16,7 @@ from app.boss_detection import page_has_raised_boss
 from app.config import DEFAULT_DXF_SCALE_MM_PER_UNIT, DEFAULT_MATERIAL
 from app.contours import arc_vertices, attach_source_curves, cubic_vertices
 from app.nesting_exclusions import BOSS_REASON, blocking_flags
-from app.title_block import confirm_scale, scale_from_title_block, title_material
+from app.title_block import POINT_MM, confirm_scale, scale_from_title_block, title_material
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,10 @@ DIMENSION_RE = re.compile(
 MAX_PDF_PAGE_VECTOR_EDGES = 20_000
 MAX_PDF_RASTER_PIXELS = 5_000_000
 VECTOR_CURVE_REVIEW = "A vector contour could not be reproduced from its source curves."
+ASSUMED_DXF_SCALE_FLAG = "Info: DXF has no unit information; assumed 1 mm per unit"
+DXF_PLAUSIBLE_EXTENT_MM = (2.0, 8000.0)
+PAPER_RATIOS = ((1, 1), (1, 2), (1, 4), (1, 5), (1, 10), (1, 20), (1, 25), (1, 50), (1, 100),
+                (2, 1), (5, 1), (10, 1))
 
 
 def _number(value):
@@ -347,6 +351,15 @@ def _extract_dxf(path, source_name):
         metadata["material"] = DEFAULT_MATERIAL
         flags.append(f'Info: Configured default material "{DEFAULT_MATERIAL}" was applied.')
     raw_length, raw_width = _dimension_from_geometry(geometry)
+    if unit_factor is None and unit_code == 0 and raw_length is not None:
+        # Most laser/plasma DXFs are unitless millimetre files. Use 1 mm per unit when the
+        # size is plausible for a plate; a matching PDF can later confirm or replace it.
+        longest = max(raw_length, raw_width)
+        if DXF_PLAUSIBLE_EXTENT_MM[0] <= longest <= DXF_PLAUSIBLE_EXTENT_MM[1]:
+            unit_factor = 1.0
+            flags[:] = [flag for flag in flags if not flag.startswith("DXF drawing units are missing")]
+            flags.append(f"{ASSUMED_DXF_SCALE_FLAG} ({longest:g} units long); it is checked against the "
+                         "matching PDF when one is available.")
     if unit_factor is not None and raw_length is not None:
         metadata["length_mm"] = raw_length * unit_factor
         metadata["width_mm"] = raw_width * unit_factor
@@ -389,6 +402,26 @@ def _drawing_segments(drawing, curves=None):
     return segments
 
 
+def _scale_from_dimension_lines(drawings, words, page):
+    """(mm per point, (drawn, real)) when several printed dimensions agree on a standard ratio."""
+    from collections import Counter
+
+    from app.boss_detection import arrow_tips
+    from app.dxf_reference import _dimension_measurements
+
+    measured = [scale for _, _, scale in _dimension_measurements(
+        words, arrow_tips(drawings, page.rect.width), page.rect.height)]
+    votes = Counter()
+    for drawn, real in PAPER_RATIOS:
+        target = POINT_MM * real / drawn
+        votes[(drawn, real)] = sum(1 for scale in measured if math.isclose(scale, target, rel_tol=.015))
+    (drawn, real), count = votes.most_common(1)[0] if votes else ((1, 1), 0)
+    runner_up = sorted(votes.values(), reverse=True)[1:2] or [0]
+    if count >= 2 and count > runner_up[0]:
+        return POINT_MM * real / drawn, (float(drawn), float(real))
+    return None
+
+
 def _extract_pdf_document(document, source_name):
     text_parts = []
     polygon_count = 0
@@ -399,6 +432,7 @@ def _extract_pdf_document(document, source_name):
     flags = []
     title_scale = None      # (mm per point, (drawing, real), confirmed by printed dimensions)
     title_grade = None
+    scale_source = "the title block"
     for page in document:
         text_parts.append(page.get_text("text"))
         drawings = page.get_drawings()
@@ -432,6 +466,10 @@ def _extract_pdf_document(document, source_name):
                 if title_grade is None:
                     title_grade = title_material(words, page.rect.height)
                 found = scale_from_title_block(words, page.rect.width, page.rect.height) if title_scale is None else None
+                if title_scale is None and not found and not dense:
+                    found = _scale_from_dimension_lines(drawings, words, page)
+                    if found:
+                        scale_source = "the printed dimension lines"
                 if found:
                     mm_per_point, ratio = found
                     lengths = [math.dist(a, b) for segment in line_work or [] for a, b in zip(segment.coords, segment.coords[1:])]
@@ -514,14 +552,20 @@ def _extract_pdf_document(document, source_name):
             raw_length, raw_width = _dimension_from_geometry(geometry)
             metadata["length_mm"], metadata["width_mm"] = raw_length * mm_per_point, raw_width * mm_per_point
             if confirmed:
-                flags.append(f"Info: Scale {label} read from the title block and confirmed by the printed dimensions.")
+                flags.append(f"Info: Scale {label} read from {scale_source} and confirmed by the printed dimensions.")
             else:
                 flags.append(
-                    f"Scale {label} was read from the title block but could not be confirmed against the printed "
+                    f"Scale {label} was read from {scale_source} but could not be confirmed against the printed "
                     "dimensions; verify it before nesting."
                 )
         else:
-            flags.append("PDF coordinates are in points; enter a verified mm-per-point scale.")
+            # Last resort: the sheet is assumed to be exported at true size (1:1).
+            mm_per_point = POINT_MM
+            metadata["scale_mm_per_unit"] = mm_per_point
+            raw_length, raw_width = _dimension_from_geometry(geometry)
+            metadata["length_mm"], metadata["width_mm"] = raw_length * mm_per_point, raw_width * mm_per_point
+            flags.append("Scale 1:1 was assumed because no scale could be read from the title block or the "
+                         "printed dimensions; verify it against the original before nesting.")
     if not metadata["material"]:
         if title_grade:
             metadata["material"] = title_grade
