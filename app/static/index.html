@@ -110,6 +110,8 @@
               <label>Thickness (mm)<input name="thickness_mm" type="number" min="0.000001" max="1000" step="any" required disabled></label>
             </div>
             <fieldset><legend>Allowed rotations</legend>
+              <label class="check-label"><input type="checkbox" name="free_rotation" checked> Rotate parts freely through 360° to save sheet space</label>
+              <label class="extra-option">Free-rotation sweep step (°)<input name="rotation_step_deg" type="number" min="1" max="90" step="any" value="5"></label>
               <label class="check-label"><input type="checkbox" name="rotation" value="0" checked>0°</label>
               <label class="check-label"><input type="checkbox" name="rotation" value="90" checked>90°</label>
               <label class="check-label"><input type="checkbox" name="rotation" value="180" checked>180°</label>
@@ -186,10 +188,11 @@
 
       <section class="panel export-panel hidden" id="exports">
         <div class="section-heading">
-          <div><h2>Download nesting</h2><p class="section-description">Print the PDF at actual size for 1:1 outlines.</p></div>
+          <div><h2>Download nesting</h2><p class="section-description">The merged report fits A4. Choose the 1:1 PDF for full-size outlines.</p></div>
           <div class="export-actions">
             <a class="button button-primary" id="download-excel" href="#" download>Download Excel</a>
             <a class="button button-secondary" id="download-all" href="#" download>Download merged PDF</a>
+            <a class="button button-secondary" id="download-actual-size" href="#" download>Download 1:1 PDF</a>
           </div>
         </div>
         <div class="sheet-downloads" id="sheet-downloads"></div>
