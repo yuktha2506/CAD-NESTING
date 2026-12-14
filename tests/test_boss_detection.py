@@ -1,15 +1,13 @@
 import tempfile
 import unittest
 from pathlib import Path
-
 from reportlab.lib.pagesizes import A3, landscape
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
-
 from app.extraction import extract_drawing
 from app.nesting_exclusions import BOSS_REASON, drawing_exclusion
 
-S = 2.0  # drawing scale: 1 model mm = 2 mm on paper
+S = 2.0 
 
 
 def _arrow(c, x, y, dx, dy):
