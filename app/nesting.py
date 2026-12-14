@@ -1,5 +1,6 @@
 import re
 from itertools import product
+from random import Random
 from math import atan2, ceil, cos, degrees, hypot, isfinite, radians, sin
 from time import monotonic
 
@@ -699,18 +700,165 @@ def _aligned_layout(parts, clearance, length, width, deadline, strategy, sweep=F
     return sheets
 
 
+def _settle(shape, x, y, sheet, clearance, step, deadline):
+    """Slide a valid placement towards both stock edges using vector clearance tests."""
+    while step >= .01 and monotonic() < deadline:
+        moved = False
+        for dx, dy in ((step, 0), (0, step)):
+            nx, ny = max(0., x - dx), max(0., y - dy)
+            if (nx, ny) != (x, y) and _fits(_translated(shape, nx, ny), sheet, clearance):
+                x, y, moved = nx, ny, True
+        if not moved:
+            step /= 2
+    return x, y
+
+
+def _raster_layout(parts, order, clearance, length, width, deadline, mode=0, max_angles=40):
+    """First-fit nesting of the real part outlines at every allowed angle.
+
+    Each sheet keeps a raster of the occupied area (cut-outs inside parts stay free, so smaller parts can sit in
+    them). Template matching finds where a rotated part fits, the exact outline test then confirms the position,
+    and the part is slid against its neighbours so the coarse grid does not waste material. ``mode`` 0 fills
+    along the sheet length from the bottom, mode 1 fills upwards from the left edge.
+    """
+    import cv2
+    import numpy as np
+
+    cell = max(length, width) / 400
+    grid_w, grid_h = int(ceil(length / cell)) + 1, int(ceil(width / cell)) + 1
+    radius = int(ceil(clearance / cell)) if clearance > 1e-9 else 0
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8) if radius else None
+
+    def paint(mask, shape, dx=0.0, dy=0.0):
+        for polygon in ([shape] if shape.geom_type == "Polygon" else shape.geoms):
+            rings = [np.rint((np.asarray(ring.coords) + (dx, dy)) / cell).astype(np.int32)
+                     for ring in [polygon.exterior, *polygon.interiors]]
+            cv2.fillPoly(mask, rings, 1)
+
+    templates = {}
+
+    def angles_for(i):
+        everything = [*parts[i][5], *parts[i][5].extra]
+        if len(everything) > max_angles:
+            primary = len(parts[i][5])
+            rest = everything[primary:]
+            stride = max(1, len(rest) / max(1, max_angles - primary))
+            everything = everything[:primary] + [rest[int(k * stride)] for k in range(max(0, max_angles - primary))
+                                                if int(k * stride) < len(rest)]
+        return everything
+
+    def template(i, angle, shape):
+        key = i, angle
+        if key not in templates:
+            w, h = shape.bounds[2:]
+            image = np.zeros((int(ceil(h / cell)) + 1, int(ceil(w / cell)) + 1), np.float32)
+            paint(image, shape)
+            templates[key] = image
+        return templates[key]
+
+    sheets = []      # (PackedSheet, occupancy mask)
+
+    def try_sheet(i, sheet, mask):
+        candidates = []
+        for angle, shape, contacts in angles_for(i):
+            w, h = shape.bounds[2:]
+            image = template(i, angle, shape)
+            if image.shape[0] > mask.shape[0] or image.shape[1] > mask.shape[1]:
+                continue
+            free = cv2.matchTemplate(mask, image, cv2.TM_CCORR) < .5
+            # nonzero already visits cells in row order. Transpose for a vertical sweep.
+            rows, cols = np.nonzero(free if mode == 0 else free.T)
+            for row, col in zip(rows[:3], cols[:3]):
+                if mode:
+                    row, col = col, row
+                x, y = float(col) * cell, float(row) * cell
+                key = (y + h, x + w) if mode == 0 else (x + w, y + h)
+                candidates.append((key, angle, shape, contacts, x, y, w, h))
+        # Verify the best raster positions with the exact outlines; only the winner is slid into contact.
+        for _, angle, shape, contacts, x, y, w, h in sorted(candidates, key=lambda item: (item[0], item[1])):
+            if monotonic() >= deadline:
+                raise PackingTimeout("Raster layout search timed out.")
+            x, y = min(x, length - w), min(y, width - h)
+            if not _fits(_translated(shape, x, y), sheet, clearance):
+                continue
+            x, y = _settle(shape, x, y, sheet, clearance, 2 * cell, deadline)
+            sheet.add((i, angle, x, y), _translated(shape, x, y), [])
+            paint(mask, shape, x, y)
+            return True
+        return False
+
+    def refresh(sheet, mask):
+        mask[:] = 0
+        for shape in sheet.shapes:
+            paint(mask, shape)
+        if kernel is not None:
+            mask[:] = cv2.dilate(mask, kernel)
+
+    for i in order:
+        for _ in range(parts[i][3]):
+            if monotonic() >= deadline:
+                raise PackingTimeout("Raster layout search timed out.")
+            placed = False
+            for sheet, mask in sheets:
+                if sheet.area + parts[i][2].area > length * width:
+                    continue
+                if try_sheet(i, sheet, mask):
+                    placed = True
+                    if kernel is not None:
+                        refresh(sheet, mask)
+                    break
+            if not placed:
+                sheet, mask = PackedSheet(), np.zeros((grid_h, grid_w), np.float32)
+                sheets.append((sheet, mask))
+                if not try_sheet(i, sheet, mask):
+                    angle, shape, _ = parts[i][5][0]
+                    sheet.add((i, angle, 0.0, 0.0), shape, [])
+                    paint(mask, shape)
+                if kernel is not None:
+                    refresh(sheet, mask)
+    return [sheet.placements for sheet, _ in sheets]
+
+
+def _raster_orders(parts):
+    """Part orders worth trying: big outlines first (a plate with a window counts at full size), long parts first."""
+    def envelope(i):
+        shape = parts[i][2]
+        return sum(Polygon(polygon.exterior).area for polygon in ([shape] if shape.geom_type == "Polygon" else shape.geoms))
+
+    def longest(i):
+        left, bottom, right, top = parts[i][2].bounds
+        return max(right - left, top - bottom)
+
+    indices = list(range(len(parts)))
+    base = sorted(indices, key=lambda i: -envelope(i))
+    yield base
+    yield sorted(indices, key=lambda i: (-round(longest(i) / 300), -envelope(i)))
+    yield sorted(indices, key=lambda i: -parts[i][2].area)
+    generator = Random(len(parts) * 7919)
+    while True:
+        order = base[:]
+        reach = max(2, min(len(order) - 1, len(order) // 2))
+        for _ in range(max(2, len(order) // 8)):
+            a = generator.randrange(reach)
+            b = min(len(order) - 1, a + generator.randrange(1, 4))
+            order[a], order[b] = order[b], order[a]
+        yield order
+
+
 def _layout_score(sheets, parts):
     used = 0.0
+    spread = 0.0
     tilted = 0
     for placements in sheets:
         right = top = 0.0
         for part_index, angle, x, y in placements:
             bounds = parts[part_index][4][angle].bounds
+            spread += x + y + (bounds[2] + bounds[3]) / 2
             if abs(angle - round(angle / 90) * 90) > 1e-6:
                 tilted += bounds[2] * bounds[3]
             right, top = max(right, x + bounds[2]), max(top, y + bounds[3])
         used += right * top
-    return len(sheets), round(used, 3), round(tilted, 3)
+    return len(sheets), round(used, 3), round(spread, 3), round(tilted, 3)
 
 
 def _compact_remnant(placements, parts, clearance, length, width, deadline):
@@ -756,9 +904,15 @@ def _fill_contour_gaps(layout, parts, clearance, length, width, deadline):
     sheets.sort(key=lambda sheet: -sheet.area)
     masks = {}
 
-    def try_gap(target, i):
+    def try_gap(target, i, until, current=None):
+        limit_x, limit_y = target.used_length, target.used_width
+        if current:
+            _, old_angle, old_x, old_y = current
+            old_shape = parts[i][4][old_angle]
+            limit_x = max(limit_x, old_x + old_shape.bounds[2])
+            limit_y = max(limit_y, old_y + old_shape.bounds[3])
         if target not in masks:
-            mask = np.zeros((int(target.used_width / cell) + 1, int(target.used_length / cell) + 1), np.uint8)
+            mask = np.zeros((int(limit_y / cell) + 1, int(limit_x / cell) + 1), np.uint8)
             for shape in target.shapes:
                 paint(mask, shape)
             radius = int(clearance / cell)
@@ -766,49 +920,86 @@ def _fill_contour_gaps(layout, parts, clearance, length, width, deadline):
                 mask = cv2.dilate(mask, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8))
             masks[target] = mask
         mask = masks[target]
-        if parts[i][2].area > target.used_width * target.used_length - target.area:
+        if parts[i][2].area > limit_y * limit_x - target.area + 1e-7:
             return False
+
+        def rank(x, y, w, h):
+            return (max(target.used_length, x + w) * max(target.used_width, y + h),
+                    x + y + (w + h) / 2)
+
         best = None
+        if current:
+            # The original location may be in a slot too tight for the raster to see.
+            x, y = _settle(old_shape, old_x, old_y, target, clearance, cell * 4, until)
+            best = rank(x, y, *old_shape.bounds[2:]), (i, old_angle, x, y), old_shape
         for angle, shape, _ in [*parts[i][5], *parts[i][5].extra]:
-            if monotonic() >= move_deadline:
+            if monotonic() >= until:
                 break
             w, h = shape.bounds[2:]
-            if w > target.used_length or h > target.used_width:
+            if w > limit_x or h > limit_y or (best and rank(0, 0, w, h) >= best[0]):
                 continue
             template = np.zeros((int(h / cell) + 1, int(w / cell) + 1), np.uint8)
             paint(template, shape)
             overlap = cv2.matchTemplate(mask, template, cv2.TM_CCORR)
-            # Prefer low, leftmost positions. Rounding may miss narrow gaps or
-            # suggest a collision, so test several alternatives against the vectors.
-            rows, cols = np.nonzero(overlap < .5)
-            for row, col in zip(rows[:8], cols[:8]):
+            # Check both edges of the free region, including tall, narrow pockets.
+            free = overlap < .5
+            rows, cols = np.nonzero(free)
+            left, bottom = np.nonzero(free.T)
+            for row, col in [*zip(rows[:6], cols[:6]), *zip(bottom[:6], left[:6])]:
                 x, y = float(col) * cell, float(row) * cell
-                score = (y + h, x + w)
-                if best and score >= best[0]:
-                    break
-                if x + w > target.used_length or y + h > target.used_width:
+                score = rank(x, y, w, h)
+                if x + w > limit_x or y + h > limit_y or (best and score >= best[0]):
                     continue
                 placed = _translated(shape, x, y)
                 if _fits(placed, target, clearance):
-                    best = score, (i, angle, x, y), placed
-                    break
+                    best = score, (i, angle, x, y), shape
         if best:
-            target.add(best[1], best[2], [])
+            _, (_, angle, x, y), shape = best
+            x, y = _settle(shape, x, y, target, clearance, 2 * cell, until)
+            target.add((i, angle, x, y), _translated(shape, x, y), [])
             masks.pop(target, None)
             return True
         return False
 
-    move_deadline = deadline - max(0, min(1, (deadline - monotonic()) * .2))
+    move_deadline = deadline - max(0, (deadline - monotonic()) * .35)
     for index in range(len(sheets) - 1, 0, -1):
         donor = sheets[index]
         remaining = []
         for placement in sorted(donor.placements, key=lambda p: -parts[p[0]][2].area):
-            if monotonic() >= move_deadline or not any(try_gap(target, placement[0]) for target in sheets[:index]):
+            if monotonic() >= move_deadline or not any(try_gap(target, placement[0], move_deadline)
+                                                       for target in sheets[:index]):
                 remaining.append(placement)
         donor.placements = remaining
-    for sheet in reversed(sheets):
+    masks.clear()
+    for number, sheet in enumerate(reversed(sheets)):
         if sheet.placements and monotonic() < deadline:
-            sheet.placements = _compact_remnant(sheet.placements, parts, clearance, length, width, deadline)
+            now = monotonic()
+            until = now + (deadline - now) / (len(sheets) - number)
+            placements = _compact_remnant(sheet.placements[:], parts, clearance, length, width,
+                                           now + (until - now) * .2)
+            sheet.placements = placements
+            if len(placements) < 2:
+                continue
+            # Rebuild from the surviving placements after transfers. Removing one
+            # part at a time lets us test its alternatives against every neighbour.
+            shapes = [_translated(parts[i][4][a], x, y) for i, a, x, y in placements]
+            for _ in range(2):
+                changed = False
+                order = sorted(range(len(shapes)), key=lambda j: -sum(shapes[j].bounds[2:]))
+                for j in order:
+                    if monotonic() >= until:
+                        break
+                    target = PackedSheet()
+                    for k, shape in enumerate(shapes):
+                        if k != j:
+                            target.add(placements[k], shape, [])
+                    original = placements[j]
+                    if try_gap(target, original[0], until, original):
+                        placements[j], shapes[j] = target.placements[-1], target.shapes[-1]
+                        changed |= placements[j] != original
+                    masks.pop(target, None)
+                if not changed or monotonic() >= until:
+                    break
     return [sheet.placements for sheet in sheets if sheet.placements]
 
 
@@ -816,7 +1007,8 @@ def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
     """Pack with every angle strategy and keep the layout that needs the fewest sheets."""
     if not fallback_parts:
         return _pack_group(parts, clearance, length, width, deadline), parts
-    gap_budget = min(20, max(0, deadline - monotonic()) * .45) if len(parts) > 1 else 0
+    count = sum(part[3] for part in parts)
+    gap_budget = min(20, max(0, deadline - monotonic()) * .45) if count > 1 else 0
     deadline -= gap_budget
     start = monotonic()
     first_deadline = start + .5 * (deadline - start)
@@ -833,6 +1025,24 @@ def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
         score = _layout_score(candidate, aligned)
         if best is None or score < best[0]:
             best = score, candidate, aligned
+    # Free-angle placement of the real outlines: turns parts to fill gaps and the windows of other parts.
+    raster_deadline = monotonic() + min(20, max(0, deadline - monotonic()) * .3) if len(parts) > 1 else 0
+    lower_bound = max(1, ceil(sum(part[2].area * part[3] for part in parts) / (length * width)))
+    stale = 0
+    try:
+        for tries, order in enumerate(_raster_orders(parts)):
+            # Even at the sheet-count lower bound, try both directions for a larger offcut.
+            if monotonic() >= raster_deadline or tries >= 16 or stale >= 5 or (
+                    tries >= 2 and best and best[0][0] <= lower_bound):
+                break
+            candidate = _raster_layout(parts, order, clearance, length, width, raster_deadline, mode=tries % 2)
+            score = _layout_score(candidate, parts)
+            if best is None or score < best[0]:
+                best, stale = (score, candidate, parts), 0
+            else:
+                stale += 1
+    except (PackingTimeout, ImportError):
+        pass
     for candidate_parts, limit in ((fallback_parts, first_deadline), (parts, deadline)):
         if best is not None:
             limit = min(limit, monotonic() + 12)
@@ -845,7 +1055,7 @@ def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
         score = _layout_score(candidate, candidate_parts)
         if best is None or score < best[0]:
             best = score, candidate, candidate_parts
-    if len(best[1]) > 1 and gap_budget > 0:
+    if gap_budget > 0:
         compact = _fill_contour_gaps(best[1], parts, clearance, length, width,
                                      min(deadline + gap_budget, monotonic() + gap_budget))
         if _layout_score(compact, parts) < best[0]:
