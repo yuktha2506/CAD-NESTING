@@ -5,6 +5,7 @@ from time import monotonic
 from shapely import affinity
 from shapely.errors import GEOSException
 from shapely.geometry import Polygon, box
+from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
@@ -219,22 +220,171 @@ def _compact_layout(parts, order, clearance, length, width, vertical, thorough, 
     return sheets
 
 
+def _straight_edges(shape):
+    polygons = [shape] if shape.geom_type == "Polygon" else shape.geoms
+    edges = []
+    for polygon in polygons:
+        ring = list(orient(polygon.simplify(.05, preserve_topology=True), sign=1).exterior.coords)
+        for start, end in zip(ring, ring[1:]):
+            dx, dy = end[0] - start[0], end[1] - start[1]
+            size = hypot(dx, dy)
+            if size > .1:
+                edges.append((size, start, end, dx / size, dy / size))
+    return sorted(edges, key=lambda edge: -edge[0])[:12]
+
+
+def _mating_offsets(first_edges, second_edges, clearance):
+    offsets = set()
+    for (_, start, end, tx, ty), (_, other_start, other_end, ux, uy) in product(first_edges, second_edges):
+        if tx * ux + ty * uy > -.999999:
+            continue
+        # Opposite facing edges can meet along their shared tangent. Move
+        # outward along the normal to preserve the full machining clearance.
+        for a, b in ((start, other_end), (end, other_start)):
+            x = a[0] - b[0] + ty * clearance
+            y = a[1] - b[1] - tx * clearance
+            offsets.add((x, y))
+            if abs(tx) > .01:
+                offsets.add((0.0, y - x / tx * ty))
+            if abs(ty) > .01:
+                offsets.add((x - y / ty * tx, 0.0))
+        offsets.add(((start[0] + end[0] - other_start[0] - other_end[0]) / 2 + ty * clearance,
+                     (start[1] + end[1] - other_start[1] - other_end[1]) / 2 - tx * clearance))
+    return offsets
+
+
+def _pair_footprints(footprints, clearance, length, width, deadline):
+    # Only consider half turns explicitly allowed for this drawing.
+    by_angle = {angle: shape for angle, shape, contacts in footprints if contacts}
+    edges = {angle: _straight_edges(shape) for angle, shape in by_angle.items()}
+    patterns = []
+    for angle, first in by_angle.items():
+        turned = round((angle + 180) % 360, 9)
+        if turned not in by_angle or turned < angle:
+            continue
+        second = by_angle[turned]
+        first_right, first_top = first.bounds[2:]
+        second_right, second_top = second.bounds[2:]
+        options = []
+        for x, y in sorted(_mating_offsets(edges[angle], edges[turned], clearance + 4e-7)):
+            if monotonic() >= deadline:
+                raise PackingTimeout("Pair placement reached its execution limit.")
+            left, bottom = min(0.0, x), min(0.0, y)
+            span_x = max(first_right, x + second_right) - left
+            span_y = max(first_top, y + second_top) - bottom
+            area = span_x * span_y
+            if (span_x > length + 1e-7 or span_y > width + 1e-7
+                    or area >= .995 * (first_right * first_top + second_right * second_top)):
+                continue
+            shifted = _translated(second, x, y)
+            if _separated(first, shifted, clearance):
+                options.append((area, span_x, span_y, left, bottom, x, y, shifted))
+        if not options:
+            continue
+        winners = [min(options, key=lambda row: row[:3]),
+                   min(options, key=lambda row: (row[1], row[0])),
+                   min(options, key=lambda row: (row[2], row[0]))]
+        for _, _, _, left, bottom, x, y, shifted in {option[:7]: option for option in winners}.values():
+            shape = _translated(first.union(shifted), -left, -bottom)
+            patterns.append((shape, [(angle, -left, -bottom), (turned, x - left, y - bottom)]))
+    return patterns
+
+
+def _paired_layout(parts, patterns_by_part, clearance, length, width, deadline, search_limit, vertical):
+    batches = []
+    expansion = []
+    for index, part in enumerate(parts):
+        name, record, base_shape, quantity, profiles, footprints = part
+        patterns = patterns_by_part.get(index)
+        if patterns:
+            options = [(i, shape, _contact_points(shape)) for i, (shape, _) in enumerate(patterns)]
+            batches.append((name, record, options[0][1], quantity // 2, profiles, options))
+            expansion.append((index, [members for _, members in patterns]))
+            quantity %= 2
+        if quantity:
+            batches.append((name, record, base_shape, quantity, profiles, footprints))
+            expansion.append((index, None))
+    if not any(patterns for _, patterns in expansion):
+        return None
+    sheets = _compact_layout(batches, range(len(batches)), clearance, length, width, vertical, False, deadline, search_limit)
+    for sheet in sheets:
+        placements = []
+        for batch, angle, x, y in sheet.placements:
+            index, patterns = expansion[batch]
+            members = patterns[angle] if patterns else [(angle, 0, 0)]
+            placements.extend((index, rotation, x + dx, y + dy) for rotation, dx, dy in members)
+        sheet.placements = placements
+    return sheets
+
+
+def _interlock_adjacent(sheets, parts, patterns_by_part, clearance, deadline):
+    for sheet in sheets:
+        placements = sheet.placements
+        shapes = [_translated(parts[index][4][angle], x, y) for index, angle, x, y in placements]
+        lines = {}
+        for i, (index, angle, x, y) in enumerate(placements):
+            if patterns_by_part.get(index):
+                lines.setdefault((index, angle, 0, round(x, 6)), []).append((y, i))
+                lines.setdefault((index, angle, 1, round(y, 6)), []).append((x, i))
+        moved = set()
+        for (index, angle, _, _), line in lines.items():
+            line.sort()
+            for (_, i), (_, j) in zip(line, line[1:]):
+                if monotonic() >= deadline:
+                    return
+                if i in moved or j in moved:
+                    continue
+                a, b = shapes[i].bounds, shapes[j].bounds
+                left, bottom = min(a[0], b[0]), min(a[1], b[1])
+                width, height = max(a[2], b[2]) - left, max(a[3], b[3]) - bottom
+                if width * height > 2.3 * parts[index][4][angle].envelope.area:
+                    continue
+                for shape, members in patterns_by_part[index]:
+                    right, top = shape.bounds[2:]
+                    if (angle not in {rotation for rotation, _, _ in members} or right > width + 1e-7
+                            or top > height + 1e-7 or right * top >= .995 * width * height):
+                        continue
+                    shifted = _translated(shape, left, bottom)
+                    if any(not _separated(shifted, other, clearance) for k, other in enumerate(shapes)
+                           if k not in (i, j)):
+                        continue
+                    for position, (rotation, dx, dy) in zip((i, j), members):
+                        x, y = left + dx, bottom + dy
+                        placements[position] = (index, rotation, x, y)
+                        shapes[position] = _translated(parts[index][4][rotation], x, y)
+                    moved.update((i, j))
+                    break
+
+
 def _pack_group(parts, clearance, length, width, deadline):
     if not parts:
         return []
     count = sum(part[3] for part in parts)
     order = list(range(len(parts)))
-    best = _compact_layout(parts, order, clearance, length, width, False, False, deadline,
-                           search_limit=40 if count > 160 else None)
+    search_limit = 40 if count > 160 else None
+    best = _compact_layout(parts, order, clearance, length, width, False, False, deadline, search_limit)
+
+    def score(sheets):
+        return (len(sheets), round(sum(sheet.used_length * sheet.used_width for sheet in sheets), 6),
+                sum(sheet.used_length + sheet.used_width for sheet in sheets))
+
     # Keep a complete layout available while looking for improvements.
+    improvement_deadline = min(deadline - .5, monotonic() + 12)
+    patterns_by_part = {}
+    try:
+        for index, part in enumerate(parts):
+            if part[3] > 1:
+                patterns_by_part[index] = _pair_footprints(part[5], clearance, length, width, improvement_deadline)
+        if any(patterns_by_part.values()):
+            for vertical in (False, True):
+                paired = _paired_layout(parts, patterns_by_part, clearance, length, width, improvement_deadline,
+                                        search_limit, vertical)
+                if score(paired) < score(best):
+                    best = paired
+    except PackingTimeout:
+        pass
     if count <= 160:
         by_area = sorted(order, key=lambda index: -parts[index][2].area)
-
-        def score(sheets):
-            return (len(sheets), round(sum(sheet.used_length * sheet.used_width for sheet in sheets), 6),
-                    sum(sheet.used_length + sheet.used_width for sheet in sheets))
-
-        improvement_deadline = min(deadline, monotonic() + 12)
         for trial_order, vertical in ((order, True), (by_area, False)):
             try:
                 candidate = _compact_layout(parts, trial_order, clearance, length, width, vertical,
@@ -243,6 +393,8 @@ def _pack_group(parts, clearance, length, width, deadline):
                 break
             if score(candidate) < score(best):
                 best = candidate
+    if any(patterns_by_part.values()):
+        _interlock_adjacent(best, parts, patterns_by_part, clearance, min(deadline, monotonic() + 2))
     return [sheet.placements for sheet in best]
 
 
