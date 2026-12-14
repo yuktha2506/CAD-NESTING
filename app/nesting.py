@@ -1,5 +1,6 @@
+import re
 from itertools import product
-from math import ceil, hypot, isfinite
+from math import atan2, ceil, cos, degrees, hypot, isfinite, radians, sin
 from time import monotonic
 
 from shapely import affinity
@@ -13,6 +14,9 @@ from app.config import MAX_NESTING_INSTANCES, NESTING_TIMEOUT_SECONDS
 from app.contours import placed_contour_paths
 from app.nesting_exclusions import blocking_flags
 
+CONSOLIDATION_SECONDS = 10
+
+
 class NestingError(ValueError):
     pass
 
@@ -25,6 +29,55 @@ def normalize_rotations(angles):
     if not angles or len(angles) > 36 or any(not isfinite(angle) for angle in angles):
         raise NestingError("Enter between 1 and 36 finite rotation angles.")
     return sorted({round(angle % 360, 9) % 360 for angle in angles})
+
+
+FREE_ROTATION_PAIR_ANGLES = 16
+
+
+def _angle_key(angle):
+    return round(angle % 360, 9) % 360
+
+
+def _add_with_half_turn(angles, angle):
+    """Store an angle together with its half turn so mating pairs of the same part remain possible."""
+    angles.setdefault(_angle_key(angle), None)
+    angles.setdefault(_angle_key(angle + 180), None)
+
+
+def free_rotation_angles(shape, user_angles, step_deg=5.0):
+    """Rotation candidates covering the full 360 degrees for one part.
+
+    Returns ``(primary, extra)``. ``primary`` holds the angles the user asked for plus the angles that lay
+    the part's minimum bounding rectangle and its longest straight edges flat against a sheet edge; the
+    packer tries these first. ``extra`` holds the remaining edge-aligned angles and a uniform sweep of
+    ``step_deg``. The rectangular packing search compares both sets at each placement.
+    """
+    primary = {}
+    for angle in user_angles:
+        _add_with_half_turn(primary, angle)
+    candidates = []
+    hull = shape.convex_hull
+    for outline in [shape] + ([hull] if hull.geom_type == "Polygon" else []):
+        for size, start, end, *_ in _straight_edges(outline):
+            candidates.append((size, degrees(atan2(end[1] - start[1], end[0] - start[0]))))
+    try:
+        rectangle = shape.minimum_rotated_rectangle
+        if rectangle.geom_type == "Polygon":
+            ring = list(rectangle.exterior.coords)
+            candidates.append((float("inf"), degrees(atan2(ring[1][1] - ring[0][1], ring[1][0] - ring[0][0]))))
+    except GEOSException:
+        pass
+    extra = {}
+    for rank, (_, edge_angle) in enumerate(sorted(candidates, key=lambda item: -item[0])):
+        target = primary if rank < 3 else extra
+        for turn in (0, 90, 180, 270):
+            _add_with_half_turn(target, -edge_angle + turn)
+    if not isfinite(step_deg) or not 1 <= step_deg <= 90:
+        raise NestingError("Rotation step must be between 1 and 90 degrees.")
+    for index in range(ceil(360 / step_deg)):
+        _add_with_half_turn(extra, index * step_deg)
+    extra = [angle for angle in extra if angle not in primary]
+    return list(primary), extra
 
 
 def manufacturing_offsets(spacing_mm=0, kerf_mm=0, margin_mm=0):
@@ -94,6 +147,20 @@ class PackedSheet:
         if count == 16 or (count >= 32 and count - self.indexed_count >= max(32, count // 8)):
             self.tree = STRtree(self.shapes)
             self.indexed_count = count
+
+
+def _remove_last(sheet):
+    """Undo the most recent ``PackedSheet.add``."""
+    sheet.placements.pop()
+    shape = sheet.shapes.pop()
+    sheet.bounds.pop()
+    sheet.contact_points.pop()
+    sheet.area -= shape.area
+    sheet.used_length = max((box_[2] for box_ in sheet.bounds), default=0.0)
+    sheet.used_width = max((box_[3] for box_ in sheet.bounds), default=0.0)
+    if sheet.indexed_count > len(sheet.shapes):
+        sheet.tree = STRtree(sheet.shapes) if len(sheet.shapes) >= 16 else None
+        sheet.indexed_count = len(sheet.shapes) if sheet.tree is not None else 0
 
 
 def _fits(shape, sheet, clearance):
@@ -184,40 +251,55 @@ def _position_on_sheet(shape, sheet, clearance, sheet_length, sheet_width, verti
     )
 
 
+class _Footprints(list):
+    """Footprints tried first, plus ``extra`` footprints that are tried only when these do not fit."""
+    extra = ()
+
+
 def _compact_layout(parts, order, clearance, length, width, vertical, thorough, deadline, search_limit=None):
     sheets = []
     blocked = {}
     dimension = 2 if vertical else 3
     for part_index in order:
         _, _, base_shape, quantity, _, footprints = parts[part_index]
-        footprints = sorted(footprints, key=lambda item: (item[1].bounds[dimension], item[0]))
+        tiers = [sorted(footprints, key=lambda item: (item[1].bounds[dimension], item[0]))]
+        if getattr(footprints, "extra", ()):
+            tiers.append(sorted(footprints.extra, key=lambda item: (item[1].bounds[dimension], item[0])))
         failed = blocked.setdefault(base_shape.wkb, {}) if search_limit else {}
         filled_for_part = set()
         for _ in range(quantity):
             if monotonic() >= deadline:
                 raise PackingTimeout("Nesting reached the execution limit before finding a complete layout.")
             recent_sheets = sheets if thorough else sheets[-(2 if search_limit else 8):]
-            for sheet in recent_sheets:
-                if (sheet in filled_for_part or failed.get(sheet) == len(sheet.shapes)
-                        or sheet.area + base_shape.area > length * width + 1e-6):
-                    continue
-                choices = []
-                for angle, footprint, contacts in footprints:
-                    position = _position_on_sheet(footprint, sheet, clearance, length, width, vertical, contacts,
-                                                  thorough, deadline, search_limit)
-                    if position is None:
+            placed = None
+            for tier, tier_footprints in enumerate(tiers):
+                for sheet in recent_sheets:
+                    key = (sheet, tier)
+                    if (key in filled_for_part or failed.get(key) == len(sheet.shapes)
+                            or sheet.area + base_shape.area > length * width + 1e-6):
                         continue
-                    shape, x, y = position
-                    right, top = shape.bounds[2:]
-                    score = (x, y, right, top) if vertical else (y, x, top, right)
-                    choices.append((score, angle, shape, x, y, contacts))
-                    if not thorough:
+                    choices = []
+                    for angle, footprint, contacts in tier_footprints:
+                        position = _position_on_sheet(footprint, sheet, clearance, length, width, vertical, contacts,
+                                                      thorough and not tier, deadline, 16 if tier else search_limit)
+                        if position is None:
+                            continue
+                        shape, x, y = position
+                        right, top = shape.bounds[2:]
+                        score = (x, y, right, top) if vertical else (y, x, top, right)
+                        choices.append((score, angle, shape, x, y, contacts))
+                        if not thorough:
+                            break
+                    if choices:
+                        _, angle, shape, x, y, contacts = min(choices, key=lambda choice: (choice[0], choice[1]))
+                        placed = sheet, angle, shape, x, y, contacts
                         break
-                if choices:
-                    _, angle, shape, x, y, contacts = min(choices, key=lambda choice: (choice[0], choice[1]))
+                    filled_for_part.add(key)
+                    failed[key] = len(sheet.shapes)
+                if placed:
                     break
-                filled_for_part.add(sheet)
-                failed[sheet] = len(sheet.shapes)
+            if placed:
+                sheet, angle, shape, x, y, contacts = placed
             else:
                 angle, shape, contacts = footprints[0]
                 sheet = PackedSheet()
@@ -363,6 +445,113 @@ def _interlock_adjacent(sheets, parts, patterns_by_part, clearance, deadline):
                     break
 
 
+def _consolidate(sheets, parts, clearance, length, width, deadline):
+    """Move parts from the emptiest sheets into free space on other sheets, dropping sheets that empty out.
+
+    Greedy placement only looks at the last few sheets for big jobs, so earlier sheets keep unused gaps.
+    """
+    capacity = length * width
+    # Paired layouts store one combined shape per pair; rebuild every sheet with one shape per part.
+    rebuilt = []
+    for sheet in sheets:
+        fresh = PackedSheet()
+        for part_index, angle, x, y in sheet.placements:
+            contacts = next((c for a, _, c in [*parts[part_index][5], *getattr(parts[part_index][5], 'extra', ())]
+                            if a == angle), [])
+            fresh.add((part_index, angle, x, y), _translated(parts[part_index][4][angle], x, y), contacts)
+        rebuilt.append(fresh)
+    sheets[:] = rebuilt
+    changed = True
+    while changed and monotonic() < deadline:
+        changed = False
+        for donor in sorted(sheets, key=lambda sheet: sheet.area)[:6]:
+            if len(sheets) < 2 or monotonic() >= deadline:
+                break
+            targets = [sheet for sheet in sheets if sheet is not donor]
+            free = sum(capacity - sheet.area for sheet in targets)
+            if donor.area > free:
+                continue
+            moves = []   # (target, donor placement index)
+            order = sorted(range(len(donor.placements)), key=lambda i: -donor.shapes[i].area)
+            ok = True
+            for index in order:
+                part_index = donor.placements[index][0]
+                base_shape = parts[part_index][2]
+                options = sorted([*parts[part_index][5], *getattr(parts[part_index][5], 'extra', ())],
+                                 key=lambda item: item[1].bounds[2])
+                placed = False
+                for target in sorted(targets, key=lambda sheet: -sheet.area):
+                    if target.area + base_shape.area > capacity + 1e-6:
+                        continue
+                    for angle, footprint, contacts in options:
+                        try:
+                            position = _position_on_sheet(footprint, target, clearance, length, width, False,
+                                                          contacts, False, deadline, 24)
+                        except PackingTimeout:
+                            position = None
+                            deadline = monotonic()
+                        if position is not None:
+                            shape, x, y = position
+                            target.add((part_index, angle, x, y), shape, contacts)
+                            moves.append(target)
+                            placed = True
+                            break
+                    if placed or monotonic() >= deadline:
+                        break
+                if not placed:
+                    ok = False
+                    break
+            if ok:
+                sheets.remove(donor)
+                changed = True
+                break
+            for target in reversed(moves):
+                _remove_last(target)
+    return sheets
+
+
+def _guillotine_layout(parts, order, clearance, length, width):
+    """Bounding-box layout using free rectangles across all sheets. It always completes quickly."""
+    items = []
+    for part_index in order:
+        _, _, _, quantity, _, footprints = parts[part_index]
+        items.extend([part_index] * quantity)
+    items.sort(key=lambda i: -min(f[1].bounds[2] * f[1].bounds[3] for f in parts[i][5]))
+    sheets, free_lists = [], []
+    for part_index in items:
+        footprints = parts[part_index][5]
+        best = None
+        for sheet_number, free in enumerate(free_lists):
+            for rect_number, (fx, fy, fw, fh) in enumerate(free):
+                for angle, shape, contacts in footprints:
+                    right, top = shape.bounds[2:]
+                    w, h = right + clearance, top + clearance
+                    if w <= fw + 1e-7 and h <= fh + 1e-7:
+                        score = (min(fw - w, fh - h), max(fw - w, fh - h))
+                        if best is None or score < best[0]:
+                            best = (score, sheet_number, rect_number, angle, shape, contacts)
+            if best is not None:
+                break
+        if best is None:
+            angle, shape, contacts = min(footprints, key=lambda f: f[1].bounds[2] * f[1].bounds[3])
+            sheets.append(PackedSheet())
+            # Only the outer edges may absorb the trailing clearance of a part.
+            free_lists.append([(0.0, 0.0, length + clearance, width + clearance)])
+            best = (None, len(sheets) - 1, 0, angle, shape, contacts)
+        _, sheet_number, rect_number, angle, shape, contacts = best
+        fx, fy, fw, fh = free_lists[sheet_number].pop(rect_number)
+        right, top = shape.bounds[2:]
+        w, h = right + clearance, top + clearance
+        sheets[sheet_number].add((part_index, angle, fx, fy), _translated(shape, fx, fy), contacts)
+        # Split the remaining L-shape along the shorter leftover side.
+        if fw - w > fh - h:
+            pieces = [(fx + w, fy, fw - w, fh), (fx, fy + h, w, fh - h)]
+        else:
+            pieces = [(fx + w, fy, fw - w, h), (fx, fy + h, fw, fh - h)]
+        free_lists[sheet_number].extend(piece for piece in pieces if piece[2] > 1e-7 and piece[3] > 1e-7)
+    return sheets
+
+
 def _shelf_layout(parts, order, clearance, length, width):
     """Row-by-row layout on bounding boxes. It always completes, so a result is never lost to a timeout."""
     sheets = []
@@ -394,7 +583,9 @@ def _first_layout(parts, order, clearance, length, width, deadline, search_limit
             return _compact_layout(parts, order, clearance, length, width, False, False, attempt_deadline, limit)
         except PackingTimeout:
             continue
-    return _shelf_layout(parts, order, clearance, length, width)
+    candidates = [_guillotine_layout(parts, order, clearance, length, width),
+                  _shelf_layout(parts, order, clearance, length, width)]
+    return min(candidates, key=lambda sheets: len(sheets))
 
 
 def _pack_group(parts, clearance, length, width, deadline):
@@ -420,7 +611,8 @@ def _pack_group(parts, clearance, length, width, deadline):
     try:
         for index, part in enumerate(parts):
             if part[3] > 1:
-                patterns_by_part[index] = _pair_footprints(part[5], clearance, length, width, improvement_deadline)
+                patterns_by_part[index] = _pair_footprints(part[5][:FREE_ROTATION_PAIR_ANGLES], clearance, length, width,
+                                                           improvement_deadline)
         if any(patterns_by_part.values()):
             for vertical in (False, True):
                 paired = _paired_layout(parts, patterns_by_part, clearance, length, width, improvement_deadline,
@@ -439,12 +631,229 @@ def _pack_group(parts, clearance, length, width, deadline):
                 break
             if score(candidate) < score(best):
                 best = candidate
+    if len(best) > 1 and monotonic() < deadline - .5:
+        _consolidate(best, parts, clearance, length, width, min(deadline - .3, monotonic() + min(CONSOLIDATION_SECONDS, 2 + count / 200)))
     if any(patterns_by_part.values()):
         _interlock_adjacent(best, parts, patterns_by_part, clearance, min(deadline, monotonic() + 2))
     return [sheet.placements for sheet in best]
 
 
-def _footprints(profiles, length, width):
+def _aligned_layout(parts, clearance, length, width, deadline, strategy, sweep=False):
+    """Compare fitting orientations at the corners of maximal empty rectangles."""
+    options = []
+    for part in parts:
+        sizes = {}
+        for angle, shape, _ in [*part[5], *(part[5].extra if sweep else ())]:
+            w, h = shape.bounds[2:]
+            sizes.setdefault((round(w, 9), round(h, 9)), angle)
+        options.append(sizes)
+    def priority(i):
+        w, h = min(options[i], key=lambda size: size[0] * size[1])
+        return (max(w, h), w * h, min(w, h), w + h, parts[i][2].area)[strategy % 5]
+
+    order = sorted(range(len(parts)), key=priority, reverse=True)
+    sheets, spaces = [], []
+    for i in order:
+        for _ in range(parts[i][3]):
+            if monotonic() >= deadline:
+                raise PackingTimeout("Aligned layout search timed out.")
+            for index in range(len(spaces) + 1):
+                if index == len(spaces):
+                    spaces.append([(0., 0., length, width)])
+                    sheets.append([])
+                free = spaces[index]
+                choices = []
+                for x, y, right, top in free:
+                    for (w, h), angle in options[i].items():
+                        dx, dy = right - x - w, top - y - h
+                        if min(dx, dy) >= -1e-7:
+                            if strategy % 3 == 0:
+                                score = (y + h, x + w)
+                            elif strategy % 3 == 1:
+                                score = (min(dx, dy), max(dx, dy))
+                            else:
+                                score = ((right - x) * (top - y) - w * h, min(dx, dy))
+                            choices.append((score, y, x, h, w, angle))
+                if choices:
+                    break
+            _, y, x, h, w, angle = min(choices)
+            sheets[index].append((i, angle, x, y))
+            # Split every intersecting space, including overlapping alternatives.
+            left, bottom, right, top = x - clearance, y - clearance, x + w + clearance, y + h + clearance
+            remaining = set()
+            for a, b, c, d in free:
+                if a >= right or b >= top or c <= left or d <= bottom:
+                    remaining.add((a, b, c, d))
+                    continue
+                if a < left:
+                    remaining.add((a, b, left, d))
+                if b < bottom:
+                    remaining.add((a, b, c, bottom))
+                if c > right:
+                    remaining.add((right, b, c, d))
+                if d > top:
+                    remaining.add((a, top, c, d))
+            spaces[index] = [rect for rect in remaining if not any(
+                a <= rect[0] and b <= rect[1] and c >= rect[2] and d >= rect[3]
+                for a, b, c, d in remaining if (a, b, c, d) != rect)]
+    return sheets
+
+
+def _layout_score(sheets, parts):
+    used = 0.0
+    tilted = 0
+    for placements in sheets:
+        right = top = 0.0
+        for part_index, angle, x, y in placements:
+            bounds = parts[part_index][4][angle].bounds
+            if abs(angle - round(angle / 90) * 90) > 1e-6:
+                tilted += bounds[2] * bounds[3]
+            right, top = max(right, x + bounds[2]), max(top, y + bounds[3])
+        used += right * top
+    return len(sheets), round(used, 3), round(tilted, 3)
+
+
+def _compact_remnant(placements, parts, clearance, length, width, deadline):
+    """Repack a partially emptied sheet to expose a continuous strip of stock."""
+    indices = [p[0] for p in placements]
+    singles = [(*parts[i][:3], 1, *parts[i][4:]) for i in indices]
+    best = _layout_score([placements], parts)
+    for strategy in range(6):
+        for sweep in (False, True):
+            try:
+                candidate = _aligned_layout(singles, clearance, length, width, deadline, strategy, sweep)
+            except PackingTimeout:
+                return placements
+            if len(candidate) != 1:
+                continue
+            score = _layout_score(candidate, singles)
+            if score < best:
+                best = score
+                placements = [(indices[i], a, x, y) for i, a, x, y in candidate[0]]
+    return placements
+
+
+def _fill_contour_gaps(layout, parts, clearance, length, width, deadline):
+    """Use coarse masks to locate gaps, accepting moves only after exact contour checks."""
+    import cv2
+    import numpy as np
+
+    cell = max(length, width) / 220
+
+    def paint(mask, shape):
+        polygons = [shape] if shape.geom_type == "Polygon" else shape.geoms
+        for polygon in polygons:
+            rings = [np.rint(np.asarray(ring.coords) / cell).astype(np.int32)
+                     for ring in [polygon.exterior, *polygon.interiors]]
+            cv2.fillPoly(mask, rings, 1)
+
+    sheets = []
+    for placements in layout:
+        sheet = PackedSheet()
+        for i, angle, x, y in placements:
+            sheet.add((i, angle, x, y), _translated(parts[i][4][angle], x, y), [])
+        sheets.append(sheet)
+    sheets.sort(key=lambda sheet: -sheet.area)
+    masks = {}
+
+    def try_gap(target, i):
+        if target not in masks:
+            mask = np.zeros((int(target.used_width / cell) + 1, int(target.used_length / cell) + 1), np.uint8)
+            for shape in target.shapes:
+                paint(mask, shape)
+            radius = int(clearance / cell)
+            if radius:
+                mask = cv2.dilate(mask, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8))
+            masks[target] = mask
+        mask = masks[target]
+        if parts[i][2].area > target.used_width * target.used_length - target.area:
+            return False
+        best = None
+        for angle, shape, _ in [*parts[i][5], *parts[i][5].extra]:
+            if monotonic() >= move_deadline:
+                break
+            w, h = shape.bounds[2:]
+            if w > target.used_length or h > target.used_width:
+                continue
+            template = np.zeros((int(h / cell) + 1, int(w / cell) + 1), np.uint8)
+            paint(template, shape)
+            overlap = cv2.matchTemplate(mask, template, cv2.TM_CCORR)
+            # Prefer low, leftmost positions. Rounding may miss narrow gaps or
+            # suggest a collision, so test several alternatives against the vectors.
+            rows, cols = np.nonzero(overlap < .5)
+            for row, col in zip(rows[:8], cols[:8]):
+                x, y = float(col) * cell, float(row) * cell
+                score = (y + h, x + w)
+                if best and score >= best[0]:
+                    break
+                if x + w > target.used_length or y + h > target.used_width:
+                    continue
+                placed = _translated(shape, x, y)
+                if _fits(placed, target, clearance):
+                    best = score, (i, angle, x, y), placed
+                    break
+        if best:
+            target.add(best[1], best[2], [])
+            masks.pop(target, None)
+            return True
+        return False
+
+    move_deadline = deadline - max(0, min(1, (deadline - monotonic()) * .2))
+    for index in range(len(sheets) - 1, 0, -1):
+        donor = sheets[index]
+        remaining = []
+        for placement in sorted(donor.placements, key=lambda p: -parts[p[0]][2].area):
+            if monotonic() >= move_deadline or not any(try_gap(target, placement[0]) for target in sheets[:index]):
+                remaining.append(placement)
+        donor.placements = remaining
+    for sheet in reversed(sheets):
+        if sheet.placements and monotonic() < deadline:
+            sheet.placements = _compact_remnant(sheet.placements, parts, clearance, length, width, deadline)
+    return [sheet.placements for sheet in sheets if sheet.placements]
+
+
+def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
+    """Pack with every angle strategy and keep the layout that needs the fewest sheets."""
+    if not fallback_parts:
+        return _pack_group(parts, clearance, length, width, deadline), parts
+    gap_budget = min(20, max(0, deadline - monotonic()) * .45) if len(parts) > 1 else 0
+    deadline -= gap_budget
+    start = monotonic()
+    first_deadline = start + .5 * (deadline - start)
+    best = None
+    # Keep a fast, orderly baseline before spending the budget on contour searches.
+    for trial in range(30):
+        sweep = trial % 2 == 1
+        aligned = parts if sweep else fallback_parts
+        try:
+            candidate = _aligned_layout(aligned, clearance, length, width, min(first_deadline, start + 4),
+                                        trial // 2, sweep)
+        except PackingTimeout:
+            break
+        score = _layout_score(candidate, aligned)
+        if best is None or score < best[0]:
+            best = score, candidate, aligned
+    for candidate_parts, limit in ((fallback_parts, first_deadline), (parts, deadline)):
+        if best is not None:
+            limit = min(limit, monotonic() + 12)
+        try:
+            candidate = _pack_group(candidate_parts, clearance, length, width, limit)
+        except PackingTimeout:
+            if best is None and candidate_parts is parts:
+                raise
+            continue
+        score = _layout_score(candidate, candidate_parts)
+        if best is None or score < best[0]:
+            best = score, candidate, candidate_parts
+    if len(best[1]) > 1 and gap_budget > 0:
+        compact = _fill_contour_gaps(best[1], parts, clearance, length, width,
+                                     min(deadline + gap_budget, monotonic() + gap_budget))
+        if _layout_score(compact, parts) < best[0]:
+            return compact, parts
+    return best[1], best[2]
+
+
+def _footprints(profiles, length, width, contacts):
     result = []
     rectangular_sizes = set()
     for angle, shape in profiles.items():
@@ -457,7 +866,7 @@ def _footprints(profiles, length, width):
             if size in rectangular_sizes:
                 continue
             rectangular_sizes.add(size)
-        result.append((angle, shape, [] if rectangle else _contact_points(shape)))
+        result.append((angle, shape, [] if rectangle else contacts(angle)))
     return result
 
 
@@ -473,6 +882,12 @@ def _serialize_shape(shape):
         }
         for part in shapes
     ]
+
+
+def _paths_inside(paths, left, bottom, right, top):
+    # A cubic Bezier lies inside the convex hull of its control points.
+    return all(left - 1e-6 <= x <= right + 1e-6 and bottom - 1e-6 <= y <= top + 1e-6
+               for path in paths for cmd in path for x, y in zip(cmd[1::2], cmd[2::2]))
 
 
 def nest_parts(records, config):
@@ -551,15 +966,52 @@ def nest_parts(records, config):
     cut_length, cut_width = length - 2 * margin, width - 2 * margin
     prepared.sort(key=lambda item: (-item[2].envelope.area, -item[2].area, str(item[0]).casefold(), item[1]["id"]))
     parts = []
+    fallback_parts = []
     origins = {}
+    full_span = {}
+    free_rotation = bool(config.get("free_rotation", False))
+    rotation_step = float(config.get("rotation_step_deg", 5))
     for name, record, base_shape, quantity in prepared:
         profiles = {}
-        for angle in rotations:
+        if free_rotation:
+            primary_angles, extra_angles = free_rotation_angles(base_shape, rotations, rotation_step)
+        else:
+            primary_angles, extra_angles = rotations, []
+        for angle in [*primary_angles, *extra_angles]:
             profile = affinity.rotate(base_shape, angle, origin=(0, 0), use_radians=False)
             min_x, min_y, _, _ = profile.bounds
             profiles[angle] = _translated(profile, -min_x, -min_y)
             origins[record["id"], angle] = (min_x, min_y)
-        footprints = _footprints(profiles, cut_length, cut_width)
+            # A nominal full-length strip can touch both cutting boundaries if its
+            # actual vector paths fit. Reserve the entire row or column during packing.
+            w, h = profiles[angle].bounds[2:]
+            dx, dy = max(0., w - cut_length) / 2, max(0., h - cut_width) / 2
+            if (geometry_tolerance and 1e-7 < max(dx, dy) <= geometry_tolerance + 1e-8
+                    and min(cut_length, cut_width) > 0):
+                paths = placed_contour_paths(record["geometry"], record["scale_mm_per_unit"],
+                                             angle, -min_x, -min_y)
+                if _paths_inside(paths, -geometry_tolerance + dx, -geometry_tolerance + dy,
+                                 cut_length + geometry_tolerance + dx, cut_width + geometry_tolerance + dy):
+                    full_span[record["id"], angle] = profiles[angle], dx, dy
+                    profiles[angle] = box(0, 0, min(w, cut_length), min(h, cut_width))
+
+        # Simplify once per drawing and rotate the same contact points with its profile.
+        source_contacts = _contact_points(base_shape)
+        def contacts(angle):
+            left, bottom = origins[record["id"], angle]
+            c, s = cos(radians(angle)), sin(radians(angle))
+            return [(c*x - s*y - left, s*x + c*y - bottom) for x, y in source_contacts]
+
+        available = {item[0]: item for item in _footprints(profiles, cut_length, cut_width, contacts)}
+
+        def build(first, rest):
+            tiers = _Footprints(available[a] for a in first if a in available)
+            tiers.extra = tuple(available[a] for a in rest if a in available)
+            if not tiers and tiers.extra:
+                tiers, tiers.extra = _Footprints(tiers.extra), ()
+            return tiers
+
+        footprints = build(primary_angles, extra_angles)
         if not footprints:
             excluded.append({
                 "drawing_id": record["id"],
@@ -568,8 +1020,14 @@ def nest_parts(records, config):
             })
             continue
         parts.append((name, record, base_shape, quantity, profiles, footprints))
+        if free_rotation:
+            # Strategy A keeps the chosen angles first and turns parts freely only to fill gaps; strategy B
+            # tries the edge-aligned angles first. The better of the two layouts is kept.
+            plain = [angle for angle in primary_angles if angle in rotations]
+            others = [angle for angle in [*primary_angles, *extra_angles] if angle not in plain]
+            fallback_parts.append((name, record, base_shape, quantity, profiles, build(plain, others) or footprints))
 
-    sheets = _pack_group(parts, clearance, cut_length, cut_width, deadline)
+    sheets, parts = _pack_best(parts, fallback_parts, clearance, cut_length, cut_width, deadline)
     instance_counts = [0] * len(parts)
     layouts = []
     total_area = length * width * len(sheets)
@@ -581,11 +1039,14 @@ def nest_parts(records, config):
         for part_index, angle, x, y in sheet:
             name, record, base_shape, quantity, profiles, _ = parts[part_index]
             instance_counts[part_index] += 1
-            sheet_materials.setdefault(" ".join(str(record.get("material") or "").split()).casefold(),
-                                       " ".join(str(record.get("material") or "").split()))
+            spelling = " ".join(str(record.get("material") or "").split())
+            sheet_materials.setdefault(re.sub(r"[\s_.-]+", "", spelling).casefold(), spelling)
             sheet_area += base_shape.area
             x += margin
             y += margin
+            profile, dx, dy = full_span.get((record["id"], angle), (profiles[angle], 0., 0.))
+            x -= dx
+            y -= dy
             raw_left, raw_bottom, raw_right, raw_top = base_shape.bounds
             entry = {
                 "instance_id": f'{record["id"]}:{instance_counts[part_index]}',
@@ -599,7 +1060,7 @@ def nest_parts(records, config):
                 "rotation": angle,
                 "x_mm": x,
                 "y_mm": y,
-                "geometry": _serialize_shape(_translated(profiles[angle], x, y)),
+                "geometry": _serialize_shape(_translated(profile, x, y)),
             }
             if any(polygon.get("contour_paths") for polygon in record["geometry"]):
                 left, bottom = origins[record["id"], angle]
@@ -655,7 +1116,11 @@ def validate_layout(layouts, spacing_mm=0, kerf_mm=0, sheet_margin_mm=0):
             min_x, min_y, max_x, max_y = current.bounds
             if (min(min_x, min_y) < edge_offset - 1e-6 or max_x > sheet_length - edge_offset + 1e-6
                     or max_y > sheet_width - edge_offset + 1e-6):
-                raise NestingError(f"Part {item['part_number']} crosses the cutting boundary of sheet {layout['sheet_number']}.")
+                if (min(min_x, min_y) < margin - 1e-6 or max_x > sheet_length - margin + 1e-6
+                        or max_y > sheet_width - margin + 1e-6
+                        or not _paths_inside(item.get("contour_paths", []), margin, margin,
+                                             sheet_length - margin, sheet_width - margin)):
+                    raise NestingError(f"Part {item['part_number']} crosses the cutting boundary of sheet {layout['sheet_number']}.")
             shapes.append(current)
         tree = STRtree(shapes)
         for index, current in enumerate(shapes):
