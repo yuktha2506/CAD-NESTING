@@ -33,6 +33,7 @@ from app.nesting import (
     nest_parts, normalize_rotations, validate_layout,
 )
 from app.nesting_exclusions import MANUAL_REASON, blocking_flags, drawing_exclusion
+from app.part_series import series_exclusions
 from app.pdf_export import generate_nesting_pdf
 from app.excel_export import generate_nesting_excel
 from app.processing import (
@@ -42,6 +43,8 @@ from app.processing import (
 logging.basicConfig(level=logging.INFO)
 STATIC_DIR = Path(__file__).parent / "static"
 LAYOUT_VERSION = 4
+STANDARD_WIDTHS_MM = (1500, 1800, 2000, 2500)
+DEFAULT_LENGTH_MM = 6300
 
 
 @asynccontextmanager
@@ -77,9 +80,12 @@ class StockSize(BaseModel):
     sheet_width_mm: float = Field(gt=0, le=100000, allow_inf_nan=False)
 
 
-class NestingConfig(StockSize):
+class NestingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    sheet_length_mm: float = Field(default=DEFAULT_LENGTH_MM, gt=0, le=100000, allow_inf_nan=False)
+    # An omitted width selects standard stock independently for each thickness.
+    sheet_width_mm: float | None = Field(default=None, gt=0, le=100000, allow_inf_nan=False)
     thickness_mm: float | None = Field(default=None, gt=0, le=1000)
     material: str | None = Field(default=None, min_length=1, max_length=255)
     spacing_mm: float = Field(default=5, ge=0, le=1000)
@@ -90,6 +96,10 @@ class NestingConfig(StockSize):
     rotation_step_deg: float = Field(default=5, ge=1, le=90, allow_inf_nan=False)
     alternative_stock_sizes: list[StockSize] = Field(default_factory=list, max_length=4)
     all_groups: bool = False
+    # Nest only parts whose part number is in the series of the main part number (the assembly's number).
+    series_only: bool = True
+    # Leave blank to detect the main part number from the assembly drawing or ZIP folder name.
+    main_part_number: str | None = Field(default=None, max_length=255)
     planning_preview: bool = False
     preview_dxf_scale: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
@@ -97,8 +107,12 @@ class NestingConfig(StockSize):
     def require_selected_group(self):
         self.rotations = normalize_rotations(self.rotations)
         _, margin = manufacturing_offsets(self.spacing_mm, self.kerf_mm, self.sheet_margin_mm)
-        options = [self, *self.alternative_stock_sizes]
-        if any(min(option.sheet_length_mm, option.sheet_width_mm) <= 2 * margin for option in options):
+        if self.sheet_width_mm is None and self.alternative_stock_sizes:
+            raise ValueError("Select a fixed width to use custom alternative stock sizes.")
+        width = self.sheet_width_mm or STANDARD_WIDTHS_MM[-1]
+        if min(self.sheet_length_mm, width) <= 2 * margin or any(
+                min(option.sheet_length_mm, option.sheet_width_mm) <= 2 * margin
+                for option in self.alternative_stock_sizes):
             raise ValueError("Margins and kerf must leave usable area on each configured stock size.")
         if self.planning_preview:
             if self.preview_dxf_scale is None:
@@ -107,6 +121,7 @@ class NestingConfig(StockSize):
             return self
         if not self.all_groups and (self.material is None or self.thickness_mm is None):
             raise ValueError("Select a material and thickness, or enable automatic grouping.")
+        self.main_part_number = (self.main_part_number or "").strip() or None
         if self.material is not None:
             self.material = self.material.strip()
             if not self.material:
@@ -340,7 +355,52 @@ def _nest_by_material_group(records, config):
     return layouts, excluded, summary
 
 
+def _nest_auto_width(records, config):
+    """Keep thickness groups together, then minimize the total stock width."""
+    length = config.get("sheet_length_mm", DEFAULT_LENGTH_MM)
+    _, margin = manufacturing_offsets(config.get("spacing_mm", 5), config.get("kerf_mm", 0),
+                                      config.get("sheet_margin_mm", 0))
+    sizes = [(length, w) for w in STANDARD_WIDTHS_MM if w > 2 * margin]
+    deadline = config.get("_deadline", monotonic() + NESTING_TIMEOUT_SECONDS)
+
+    # Start with the widest stock so a failed narrow trial cannot drop oversize
+    # components. Most groups can be trimmed to their final width immediately.
+    def pack(width, until):
+        result = nest_parts(records, {**config, "sheet_length_mm": length,
+                                     "sheet_width_mm": width, "_deadline": until})
+        _use_smaller_stock(result, sizes, config)
+        return result
+
+    def score(result):
+        layouts, _, summary = result
+        return -summary["placed_count"], len(layouts), summary["total_area_mm2"]
+
+    best = pack(sizes[-1][1], deadline)
+    if not best[0]:
+        return best
+    # A different packing may fit a narrower width even when trimming cannot.
+    # Share the group's remaining search time between the feasible alternatives.
+    for index, (_, width) in enumerate(sizes[:-1]):
+        layouts, _, summary = best
+        if len(layouts) == 1 and layouts[0]["sheet_width_mm"] <= width:
+            break
+        if summary["component_area_mm2"] > len(layouts) * (length - 2 * margin) * (width - 2 * margin) + .01:
+            continue
+        now = monotonic()
+        if now >= deadline:
+            break
+        try:
+            candidate = pack(width, now + (deadline - now) / (len(sizes) - index - 1))
+        except PackingTimeout:
+            continue
+        if score(candidate) < score(best):
+            best = candidate
+    return best
+
+
 def _nest_for_stock_options(records, config):
+    if config.get("sheet_width_mm") is None:
+        return _nest_auto_width(records, config)
     primary = (config["sheet_length_mm"], config["sheet_width_mm"])
     sizes = [primary]
     for option in config.get("alternative_stock_sizes", []):
@@ -811,6 +871,16 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
         elif config.planning_preview and item.extension != "dxf":
             excluded_by_id[item.id] = {"drawing_id": item.id, "name": item.source_name,
                                        "reason": "The planning preview uses DXF cut profiles."}
+    main_part_number = None
+    if config.series_only:
+        main_part_number, outside_series = series_exclusions([
+            {"id": item.id, "source_name": item.source_name, "part_number": item.part_number,
+             "review_flags": item.review_flags} for item in drawings if item.status != "unsupported"
+        ], config.main_part_number)
+        for drawing_id, reason in outside_series.items():
+            if drawing_id not in references and drawing_id not in excluded_by_id:
+                name = next(item.source_name for item in drawings if item.id == drawing_id)
+                excluded_by_id[drawing_id] = {"drawing_id": drawing_id, "name": name, "reason": reason}
     # Only the latest revision of each drawing is nested, even when that revision is excluded for another reason.
     superseded = _superseded_revisions([
         {"id": item.id, "source_name": item.source_name, "extension": item.extension,
@@ -856,6 +926,7 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
     except NestingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     summary["excluded"] = excluded
+    summary["main_part_number"] = main_part_number
     summary["references"] = list(references.values())
     summary["reference_count"] = len(references)
     if config.planning_preview:
