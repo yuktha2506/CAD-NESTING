@@ -1,6 +1,5 @@
 import unittest
 from unittest.mock import patch
-
 import pymupdf
 from shapely.geometry import LineString, Polygon, box
 from sqlalchemy import create_engine
