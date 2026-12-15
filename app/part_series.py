@@ -1,9 +1,3 @@
-"""Decide which drawings belong to the same part-number series as the job's main part.
-
-A job is normally one assembly (for example ``TC080-008-001``) whose fabricated components are numbered in
-its series (``TC080-008-001-001``, ``TC080-008-001-002`` ...). Purchased or standard items in the same ZIP
-(``49-03-100``, ``10.26.0063``) are not in that series and must not be nested.
-"""
 import re
 from pathlib import PurePosixPath
 
