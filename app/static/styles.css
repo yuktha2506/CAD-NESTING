@@ -94,7 +94,7 @@ tr.selected { background: #f0f8f7; }
 .nesting-panel { scroll-margin-top: 14px; }
 .config-grid { align-items: end; grid-template-columns: repeat(3, minmax(0, 200px)); }
 .config-grid > label, .review-form > label { color: var(--muted); font-size: 13px; }
-.config-grid label input, .review-form input:not([type="checkbox"]) { background: #fff; border: 1px solid #cbd7db; border-radius: 5px; color: var(--ink); margin-top: 5px; min-width: 0; padding: 8px; width: 100%; }
+.config-grid label input, .config-grid label select, .review-form input:not([type="checkbox"]) { background: #fff; border: 1px solid #cbd7db; border-radius: 5px; color: var(--ink); margin-top: 5px; min-width: 0; padding: 8px; width: 100%; }
 .nest-options { margin: 14px 0; }
 .nest-actions { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .nest-actions label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
@@ -120,6 +120,8 @@ input[type="checkbox"] { accent-color: var(--teal); margin: 0; }
 .part-shape { fill: rgba(41, 143, 148, .1); stroke: #19788a; stroke-width: .55; vector-effect: non-scaling-stroke; }
 .part-group { cursor: grab; }
 .part-group.dragging { cursor: grabbing; opacity: .75; }
+.req-box { fill: none; stroke: #d62828; stroke-width: 1.4; stroke-dasharray: 8 5; pointer-events: none; }
+.req-label { fill: #d62828; font-family: Arial, sans-serif; font-size: 14px; font-weight: 600; text-anchor: end; pointer-events: none; }
 .part-label { fill: #29444c; font-family: Arial, sans-serif; font-size: 9px; pointer-events: none; text-anchor: middle; }
 .nest-summary { padding: 4px 3px; }
 .utilization-card { background: #f2f8f7; border: 1px solid #e0eeeb; border-radius: 6px; padding: 13px; }
