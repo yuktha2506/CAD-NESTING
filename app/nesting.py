@@ -875,13 +875,6 @@ def _settle(shape, x, y, sheet, clearance, step, deadline):
 
 def _raster_layout(parts, order, clearance, length, width, deadline, mode=0, max_angles=40,
                    prefer_half_turn=False):
-    """First-fit nesting of the real part outlines at every allowed angle.
-
-    Each sheet keeps a raster of the occupied area (cut-outs inside parts stay free, so smaller parts can sit in
-    them). Template matching finds where a rotated part fits, the exact outline test then confirms the position,
-    and the part is slid against its neighbours so the coarse grid does not waste material. ``mode`` 0 fills
-    along the sheet length from the bottom, mode 1 fills upwards from the left edge.
-    """
     import cv2
     import numpy as np
 
