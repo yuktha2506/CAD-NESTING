@@ -1,7 +1,7 @@
 import re
 from itertools import product
 from random import Random
-from math import atan2, ceil, cos, degrees, hypot, isfinite, radians, sin
+from math import atan2, ceil, cos, degrees, hypot, isfinite, prod, radians, sin
 from time import monotonic
 
 from shapely import affinity
@@ -875,6 +875,13 @@ def _settle(shape, x, y, sheet, clearance, step, deadline):
 
 def _raster_layout(parts, order, clearance, length, width, deadline, mode=0, max_angles=40,
                    prefer_half_turn=False):
+    """First-fit nesting of the real part outlines at every allowed angle.
+
+    Each sheet keeps a raster of the occupied area (cut-outs inside parts stay free, so smaller parts can sit in
+    them). Template matching finds where a rotated part fits, the exact outline test then confirms the position,
+    and the part is slid against its neighbours so the coarse grid does not waste material. ``mode`` 0 fills
+    along the sheet length from the bottom, mode 1 fills upwards from the left edge.
+    """
     import cv2
     import numpy as np
 
@@ -1468,6 +1475,122 @@ def _tighten_layout(layout, parts, clearance, length, width, deadline):
     return result
 
 
+def _block_cost(right, top):
+    """Balance occupied area and aspect ratio without favoring a sheet axis."""
+    area = right * top
+    return area + min(.35 * area, .18 * (right - top) ** 2)
+
+
+def _block_sheet(placements, parts, clearance, length, width, deadline, stock_sizes):
+    """Try compact rectangles and opposing contour pairs on an already complete sheet."""
+    from collections import Counter
+
+    expected = Counter(i for i, *_ in placements)
+    right, top = _extent(placements, parts)
+    # Do not turn a layout that fits narrower stock into one needing a larger sheet.
+    length, width = min(((w, h) for w, h in stock_sizes if w >= right - 1e-7 and h >= top - 1e-7),
+                        key=lambda size: size[0] * size[1], default=(length, width))
+    indices = sorted(expected)
+    best = placements
+    best_score = _block_cost(right, top), right * top, right
+    area_limit = right * top * 1.05
+    area = sum(parts[i][2].area * expected[i] for i in indices)
+    if best_score[0] <= area * 1.001:
+        return best
+
+    def consider(layout):
+        nonlocal best, best_score
+        if len(layout) != 1 or len(layout[0]) != len(placements):
+            return
+        candidate = [(indices[i], a, x, y) for i, a, x, y in layout[0]]
+        w, h = _extent(candidate, parts)
+        score = _block_cost(w, h), w * h, w
+        if (score < best_score and w * h <= area_limit
+                and Counter(i for i, *_ in candidate) == expected
+                and _sheet_is_valid(candidate, parts, clearance, length, width)):
+            best_score, best = score, candidate
+
+    # Retain both directions of each useful orientation for interlocking edges.
+    options = []
+    envelope_area = 0.
+    min_length = 0.
+    for i in indices:
+        if monotonic() >= deadline:
+            return best
+        footprints = parts[i][5]
+        choices = []
+        for item in (*footprints, *footprints.extra):
+            w, h = item[1].bounds[2:]
+            if w <= length + 1e-7 and h <= width + 1e-7:
+                choices.append((w, h, item))
+        if not choices:
+            return best
+        choices.sort(key=lambda row: (row[0] * row[1], row[2][0]))
+        envelope_area += choices[0][0] * choices[0][1] * expected[i]
+        min_length = max(min_length, min(w for w, _, _ in choices))
+        options.append(choices)
+
+    # Probe around a square and around the minimum width of the longest part.
+    # A target can force turns that greedy placement on a full sheet never tries.
+    side = max(envelope_area ** .5, envelope_area / width, min_length)
+    targets = [min(length, max(min_length, side * factor))
+               for factor in (1, 1.08, .92, 1.2, .8, 1.4, .65, 1.65)]
+    targets.extend([length, min_length])
+    for choices in options:
+        for w, h, _ in choices[:4]:
+            copies = max(1, round((side + clearance) / (w + clearance)))
+            targets.append(min(length, max(min_length, copies * (w + clearance) - clearance)))
+    until = monotonic() + max(0, deadline - monotonic()) * .45
+    pools = []
+    for limit in dict.fromkeys(targets):
+        if monotonic() >= until:
+            break
+        if limit * width < area - 1e-6:
+            continue
+        pool = []
+        for i, choices in zip(indices, options):
+            fits = _Footprints(item for w, h, item in choices if w <= limit + 1e-7)
+            if not fits:
+                break
+            pool.append((*parts[i][:3], expected[i], parts[i][4], fits))
+        if len(pool) != len(indices):
+            continue
+        pools.append((limit, pool))
+        try:
+            for strategy in (0, 1, 2, 4, 6):
+                consider(_aligned_layout(pool, clearance, limit, width, until, strategy))
+        except PackingTimeout:
+            break
+
+    # Rectangular bounds overstate the space used by a taper or notch. Also
+    # test real edges inside the compact targets, including alternating pairs.
+    for limit, pool in pools:
+        if monotonic() >= deadline:
+            break
+        trial_end = min(deadline, monotonic() + .35)
+        try:
+            consider(_horizontal_layout(pool, clearance, limit, width, trial_end))
+            for layout in _repeat_rows(pool, clearance, limit, width, trial_end):
+                consider(layout)
+        except PackingTimeout:
+            continue
+    return best
+
+
+def _compact_blocks(layout, parts, clearance, length, width, deadline, stock_sizes):
+    result = list(layout)
+    for index, sheet in enumerate(layout):
+        now = monotonic()
+        if now >= deadline:
+            break
+        try:
+            result[index] = _block_sheet(sheet, parts, clearance, length, width,
+                                         now + (deadline - now) / (len(layout) - index), stock_sizes)
+        except (PackingTimeout, GEOSException):
+            continue
+    return result
+
+
 def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
     """Find a complete layout, then use part of the time budget to tighten the sheets that are not full."""
     reserve = min(SQUEEZE_SECONDS, max(0.0, deadline - monotonic()) * SQUEEZE_SHARE)
@@ -1515,6 +1638,269 @@ def _paths_inside(paths, left, bottom, right, top):
     # A cubic Bezier lies inside the convex hull of its control points.
     return all(left - 1e-6 <= x <= right + 1e-6 and bottom - 1e-6 <= y <= top + 1e-6
                for path in paths for cmd in path for x, y in zip(cmd[1::2], cmd[2::2]))
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Hollow filling
+#
+# A large part often has a cut-out, and large parts leave enclosed gaps between them. Smaller parts that sit
+# elsewhere on the sheet (or on a later sheet) are moved into such an empty space whenever their real outline
+# fits there with the required clearance. Every move is checked with the same exact outline test that the
+# normal placement uses, and a sheet that fails the final exact check keeps its original layout.
+# --------------------------------------------------------------------------------------------------------------
+HOLLOW_SCAN_CELLS = 48           # trial positions per axis when scanning one empty space
+HOLLOW_MAX_EXTRA_ANGLES = 12     # free-rotation sweep angles tried per part in addition to the chosen ones
+HOLLOW_LOOSE_PENALTY = .08       # a sweep angle must beat an edge-aligned angle by this share of the part height
+
+
+def _enclosed_voids(shapes, clearance):
+    """Empty spaces in and between placed outlines: cut-outs, open recesses of U/L/C shapes and gaps between parts.
+
+    Each space is the region where another part's outline may lie while still keeping ``clearance`` from every
+    placed outline.
+    """
+    if not shapes:
+        return []
+    grown = unary_union([shape.buffer(clearance, quad_segs=8) if clearance > 1e-7 else shape for shape in shapes])
+    polygons = [grown] if grown.geom_type == "Polygon" else list(grown.geoms)
+    voids = []
+    for polygon in polygons:
+        for ring in polygon.interiors:
+            free = Polygon(ring).difference(grown)
+            voids.extend([free] if free.geom_type == "Polygon" else
+                         [g for g in getattr(free, "geoms", []) if g.geom_type == "Polygon"])
+    # Open pockets: the recess of a U, L or C shaped part is not enclosed, but it lies inside the part's convex hull.
+    for shape in shapes:
+        hull = shape.convex_hull
+        if hull.geom_type != "Polygon" or hull.area - shape.area < 1e-6:
+            continue
+        free = hull.difference(grown)
+        for g in ([free] if free.geom_type == "Polygon" else getattr(free, "geoms", [])):
+            # A cut-out that is already listed as an enclosed space is not listed again.
+            if g.geom_type == "Polygon" and not any(known.buffer(1e-3).covers(g) for known in voids):
+                voids.append(g)
+    return [void for void in voids if not void.is_empty and void.area > 1e-6]
+
+
+def _angle_options(parts, i):
+    """(angle, is_sweep) pairs for a part: the chosen and edge-aligned angles first, then a thin sweep."""
+    tiers = parts[i][5]
+    extra = list(getattr(tiers, "extra", ()))
+    extra = extra[::max(1, ceil(len(extra) / HOLLOW_MAX_EXTRA_ANGLES))]
+    return [(item[0], False) for item in tiers] + [(item[0], True) for item in extra]
+
+
+def _scan_values(start, span, step):
+    count = ceil(span / step - 1e-9) if span > 1e-7 else 0
+    return [start + min(span, k * step) for k in range(count + 1)]
+
+
+def _gravity_spot(parts, i, region, covers, sheet, clearance, deadline):
+    """Lowest, then left-most position for part ``i`` inside ``region``, as ``(i, angle, x, y)``.
+
+    Parts settle to the floor of the space and then slide against the wall, which stacks them in tidy rows
+    and leaves the rest of the space as one open area. Edge-aligned angles are preferred over sweep angles.
+    """
+    v_left, v_bottom, v_right, v_top = region.bounds
+    best = None
+    for angle, loose in _angle_options(parts, i):
+        profile = parts[i][4][angle]
+        w, h = profile.bounds[2:]
+        if w > v_right - v_left + 1e-7 or h > v_top - v_bottom + 1e-7 or profile.area > region.area + 1e-7:
+            continue
+        penalty = HOLLOW_LOOSE_PENALTY * h if loose else 0.
+        if best and v_bottom + h + penalty >= best[0][0] - 1e-9:
+            continue
+        span_x, span_y = v_right - v_left - w, v_top - v_bottom - h
+        step = max(clearance, min(w, h) / 4, span_x / HOLLOW_SCAN_CELLS, span_y / HOLLOW_SCAN_CELLS, .5)
+        xs = _scan_values(v_left, span_x, step)
+        found = None
+        for y in _scan_values(v_bottom, span_y, step):
+            rank = y + h + penalty
+            if best and rank >= best[0][0] - 1e-9:
+                break
+            for x in xs:
+                if monotonic() >= deadline:
+                    raise PackingTimeout("Hollow filling reached its time limit.")
+                positioned = _translated(profile, x, y)
+                if covers(positioned) and _fits(positioned, sheet, clearance):
+                    found = rank, x, y
+                    break
+            if found:
+                break
+        if found and (best is None or (found[0], found[1]) < (best[0][0], best[0][1])):
+            best = (found[0], found[1]), angle, found[1], found[2], profile
+    if not best:
+        return None
+    _, angle, x, y, profile = best
+    # Slide down and left until the part touches its neighbours, keeping it inside the space.
+    sx, sy = _settle(profile, x, y, sheet, clearance, max(.2, min(profile.bounds[2:]) / 8),
+                     min(deadline, monotonic() + .5))
+    if (sx, sy) != (x, y) and covers(_translated(profile, sx, sy)):
+        x, y = sx, sy
+    return i, angle, x, y
+
+
+def _fill_hollows(layout, parts, clearance, length, width, deadline):
+    """Move parts into empty spaces (cut-outs, recesses, gaps) and pack what sits there tidily."""
+    if monotonic() >= deadline or not layout or not parts:
+        return layout
+    from shapely.prepared import prep
+
+    members = []        # per sheet: list of [placement, shape]
+    for placements in layout:
+        members.append([[(i, a, x, y), _translated(parts[i][4][a], x, y)] for i, a, x, y in placements])
+
+    def build(k, skip=()):
+        sheet = PackedSheet()
+        for entry in members[k]:
+            if not any(entry is other for other in skip):
+                sheet.add(entry[0], entry[1], [])
+        return sheet
+
+    sheets = [build(k) for k in range(len(members))]
+    min_area = min(parts[i][4][a].area for i, a, *_ in (p for sheet in layout for p in sheet))
+
+    def enclosed(k, shape):
+        """True when the shape already lies inside a cut-out or recess of another part on its sheet."""
+        for _, other_shape in members[k]:
+            if other_shape is shape or not other_shape.envelope.covers(shape.envelope):
+                continue
+            if other_shape.convex_hull.covers(shape):
+                return True
+        return False
+
+    moved, enclosed_ids, failed, changed = set(), set(), set(), set()
+
+    def move_in():
+        """Move parts from elsewhere into empty spaces. Returns True when anything moved."""
+        any_moved = False
+        progress = True
+        while progress and monotonic() < deadline:
+            progress = False
+            for k in range(len(sheets)):
+                voids = [v for v in _enclosed_voids(sheets[k].shapes, clearance) if v.area >= min_area - 1e-7]
+                voids.sort(key=lambda v: -v.area)
+                for void in voids:
+                    signature = (k, round(void.area, 1), round(void.bounds[0], 1), round(void.bounds[1], 1))
+                    covers = prep(void.buffer(1e-4)).covers
+                    candidates = [(n, m) for n, sheet in enumerate(members) for m in range(len(sheet))
+                                  if id(sheet[m][1]) not in moved]
+                    candidates.sort(key=lambda nm: (0 if nm[0] > k else 1 if nm[0] == k else 2,
+                                                    -members[nm[0]][nm[1]][1].area))
+                    for n, m in candidates:
+                        placement, shape = members[n][m]
+                        i = placement[0]
+                        if ((signature, i) in failed or id(shape) in enclosed_ids
+                                or parts[i][4][placement[1]].area > void.area):
+                            continue
+                        spot = _gravity_spot(parts, i, void, covers, sheets[k], clearance, deadline)
+                        if not spot:
+                            failed.add((signature, i))
+                            continue
+                        if enclosed(n, shape):
+                            # Already inside a cut-out or recess of another part: moving it gains nothing.
+                            enclosed_ids.add(id(shape))
+                            continue
+                        positioned = _translated(parts[i][4][spot[1]], spot[2], spot[3])
+                        del members[n][m]
+                        members[k].append([spot, positioned])
+                        moved.add(id(positioned))
+                        changed.update((n, k))
+                        sheets[n], sheets[k] = build(n), build(k)
+                        progress = any_moved = True
+                        break
+                    if progress:
+                        break
+                if progress:
+                    break
+        return any_moved
+
+    def repack():
+        """Re-pack the parts that sit in a part's recess or cut-out, lowest and leftmost first."""
+        improved = False
+        for k in range(len(members)):
+            for host_entry in list(members[k]):
+                host = host_entry[1]
+                hull = host.convex_hull
+                if hull.geom_type != "Polygon" or hull.area - host.area < min_area:
+                    continue
+                contents = [e for e in members[k] if e is not host_entry and hull.covers(e[1])
+                            and e[1].area <= .5 * host.area]
+                if not contents:
+                    continue
+                rest = [e for e in members[k] if not any(e is c for c in contents)]
+                grown = unary_union([e[1].buffer(clearance, quad_segs=8) if clearance > 1e-7 else e[1]
+                                     for e in rest])
+                region = hull.difference(grown)
+                if region.is_empty:
+                    continue
+                covers = prep(region.buffer(1e-4)).covers
+
+                def cost(shapes):
+                    """Height of the stack first, then how low and how far left the parts sit."""
+                    shapes = list(shapes)
+                    top = max(sh.bounds[3] for sh in shapes)
+                    return round(top), sum(sh.area * (sh.centroid.y + .3 * sh.centroid.x) for sh in shapes)
+
+                orders = (lambda e: -e[1].area, lambda e: -e[1].bounds[3] + e[1].bounds[1],
+                          lambda e: -e[1].bounds[2] + e[1].bounds[0],
+                          lambda e: -max(e[1].bounds[2] - e[1].bounds[0], e[1].bounds[3] - e[1].bounds[1]))
+                best = None
+                for key in orders:
+                    sheet = build(k, skip=contents)
+                    placed = []
+                    for entry in sorted(contents, key=key):
+                        spot = _gravity_spot(parts, entry[0][0], region, covers, sheet, clearance, deadline)
+                        if not spot:
+                            placed = None
+                            break
+                        shape = _translated(parts[spot[0]][4][spot[1]], spot[2], spot[3])
+                        sheet.add(spot, shape, [])
+                        placed.append((entry, spot, shape))
+                    if placed and (best is None or cost(sh for _, _, sh in placed) < best[0]):
+                        best = cost(sh for _, _, sh in placed), placed
+                if not best:
+                    continue
+                old_top, old_energy = cost(e[1] for e in contents)
+                new_top, new_energy = best[0]
+                if new_top < old_top - 1 or (new_top <= old_top + 1 and new_energy < .98 * old_energy - 1e-6):
+                    for entry, spot, shape in best[1]:
+                        entry[0], entry[1] = spot, shape
+                    changed.add(k)
+                    improved = True
+                    sheets[k] = build(k)
+        return improved
+
+    def valid():
+        return all(_sheet_is_valid([e[0] for e in members[k]], parts, clearance, length, width)
+                   for k in changed if members[k])
+
+    try:
+        move_in()
+        snapshot = [[list(e) for e in sheet] for sheet in members]
+        saved = set(changed)
+        try:
+            if repack():
+                move_in()
+        except (PackingTimeout, GEOSException):
+            pass
+        if not valid():
+            # The tidy-up failed the exact check: keep the moves made before it, if those are valid.
+            members[:] = snapshot
+            changed.intersection_update(saved)
+            changed.update(saved)
+    except (PackingTimeout, GEOSException):
+        pass
+    if not valid():
+        return layout
+    result = []
+    for k, placements in enumerate(layout):
+        if k in changed:
+            placements = [e[0] for e in members[k]]
+        if placements:
+            result.append(placements)
+    return result
 
 
 def nest_parts(records, config):
@@ -1654,7 +2040,19 @@ def nest_parts(records, config):
             others = [angle for angle in [*primary_angles, *extra_angles] if angle not in plain]
             fallback_parts.append((name, record, base_shape, quantity, profiles, build(plain, others) or footprints))
 
-    sheets, parts = _pack_best(parts, fallback_parts, clearance, cut_length, cut_width, deadline)
+    compact = config.get("compact_blocks", False)
+    reserve = min(5., max(0., deadline - monotonic()) * .08) if compact else 0.
+    hollow_reserve = min(6., max(0., deadline - monotonic()) * .06)
+    sheets, parts = _pack_best(parts, fallback_parts, clearance, cut_length, cut_width,
+                               deadline - reserve - hollow_reserve)
+    if compact:
+        sizes = [(w - 2 * margin, h - 2 * margin) for w, h in config.get("_stock_sizes", ())
+                 if w <= length and h <= width]
+        sheets = _compact_blocks(sheets, parts, clearance, cut_length, cut_width,
+                                 min(deadline - hollow_reserve, monotonic() + reserve), sizes)
+    # Small parts go inside the cut-outs of big parts and into enclosed gaps between parts.
+    sheets = _fill_hollows(sheets, parts, clearance, cut_length, cut_width,
+                           min(deadline, monotonic() + max(hollow_reserve, 8.)))
     instance_counts = [0] * len(parts)
     layouts = []
     total_area = length * width * len(sheets)
@@ -1723,6 +2121,134 @@ def nest_parts(records, config):
         "utilization_percent": round(component_area / total_area * 100, 2) if total_area else 0,
         "scrap_percent": round((1 - component_area / total_area) * 100, 2) if total_area else 0,
     }
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Near-square block refinement
+#
+# After the normal search, a sheet that is only partly filled is nested again inside a smaller, near-square
+# container (bounded in length AND width). The engine then rotates and re-orders the parts to fill that
+# container, so the parts end up in one compact, roughly square block and the rest of the sheet is one large
+# reusable offcut. A refined sheet replaces the original only if it holds exactly the same parts, passes the
+# exact outline/clearance validation, and its block (area plus an aspect-ratio penalty) is smaller.
+# --------------------------------------------------------------------------------------------------------------
+SQUARE_MIN_PARTS = 3              # fewer parts than this cannot form a meaningful block
+SQUARE_ROUNDS = 4                 # successive shrink attempts per sheet
+SQUARE_SHRINK = (.92, .96)        # target block area as a share of the block found so far, tightest first
+SQUARE_RATIOS = (1., 1.22, .82)   # block aspect ratios (length / width) tried around a square
+SQUARE_DENSITY_LIMIT = .86        # a block already this dense cannot be tightened in a useful way
+SQUARE_MIN_GAIN = .01             # keep a refined block only if its cost is at least 1% lower
+SQUARE_MIN_ATTEMPT = 14           # the engine needs about this long to fit a tighter block
+
+
+def _layout_extent(parts):
+    points = [point for item in parts for polygon in item["geometry"] for point in polygon["outer"]]
+    return max(x for x, _ in points), max(y for _, y in points)
+
+
+def _square_containers(right, top, area, length, width):
+    """Near-square rectangles that are smaller than the current ``right`` x ``top`` block."""
+    seen = set()
+    for shrink in SQUARE_SHRINK:
+        target = right * top * shrink
+        if target < area * 1.04:
+            continue
+        for ratio in SQUARE_RATIOS:
+            w = min(length, (target * ratio) ** .5)
+            h = target / w
+            if h > width:
+                h = width
+                w = min(length, target / h)
+            key = (round(w), round(h))
+            if key in seen or w * h < area * 1.02 or (w >= right - 1 and h >= top - 1):
+                continue
+            seen.add(key)
+            yield w, h
+
+
+def _refine_sheet(layout, records, config, until):
+    parts = layout["parts"]
+    if len(parts) < SQUARE_MIN_PARTS or any(item["drawing_id"] not in records for item in parts):
+        return layout
+    area = sum(item["area_mm2"] for item in parts)
+    right, top = _layout_extent(parts)
+    if area >= SQUARE_DENSITY_LIMIT * right * top:
+        return layout
+    length, width = layout["sheet_length_mm"], layout["sheet_width_mm"]
+    counts = {}
+    for item in parts:
+        counts[item["drawing_id"]] = counts.get(item["drawing_id"], 0) + 1
+    sub_records = [{**records[drawing_id], "quantity": count} for drawing_id, count in counts.items()]
+    best, best_cost = layout, _block_cost(right, top)
+    for _ in range(SQUARE_ROUNDS):
+        containers = list(_square_containers(right, top, area, length, width))
+        improved = False
+        for number, (w, h) in enumerate(containers):
+            now = monotonic()
+            if until - now < SQUARE_MIN_ATTEMPT * .75:
+                return best
+            try:
+                found, excluded, _ = nest_parts(sub_records, {
+                    **config, "sheet_length_mm": w, "sheet_width_mm": h, "compact_blocks": False,
+                    "_deadline": now + min(until - now, max(SQUARE_MIN_ATTEMPT, (until - now) / max(1, len(containers) - number))),
+                })
+            except (NestingError, GEOSException):
+                continue
+            if len(found) != 1 or excluded or found[0]["placed_count"] != len(parts):
+                continue
+            new_right, new_top = _layout_extent(found[0]["parts"])
+            cost = _block_cost(new_right, new_top)
+            if cost >= best_cost * (1 - SQUARE_MIN_GAIN):
+                continue
+            candidate = {**layout, "parts": found[0]["parts"]}
+            # Keep each part's original instance id and demand so saved edits and reports stay consistent.
+            ids, quantities = {}, {}
+            for item in sorted(parts, key=lambda p: (p["drawing_id"], int(str(p["instance_id"]).rsplit(":", 1)[-1]))):
+                ids.setdefault(item["drawing_id"], []).append(item["instance_id"])
+                quantities[item["drawing_id"]] = item["quantity"]
+            candidate["parts"] = [{**item, "instance_id": ids[item["drawing_id"]].pop(0),
+                                   "quantity": quantities[item["drawing_id"]]} for item in found[0]["parts"]]
+            try:
+                validate_layout([candidate], config.get("spacing_mm", 5), config.get("kerf_mm", 0),
+                                config.get("sheet_margin_mm", 0))
+            except NestingError:
+                continue
+            best, best_cost, right, top = candidate, cost, new_right, new_top
+            improved = True
+            break              # plan the next, tighter containers around the new block
+        if not improved:
+            break
+    return best
+
+
+def refine_square_blocks(result, records, config, seconds):
+    """Tighten partly filled sheets of a finished nesting result into near-square blocks.
+
+    ``seconds`` is a dedicated refinement window. It is shared between the sheets in proportion to the block
+    area each one wastes, so the loosest sheets get the most search time.
+    """
+    layouts, excluded, summary = result
+    by_id = {record["id"]: record for record in records}
+    until = monotonic() + seconds
+    waste = {}
+    for k, layout in enumerate(layouts):
+        if len(layout["parts"]) >= SQUARE_MIN_PARTS:
+            block = prod(_layout_extent(layout["parts"]))
+            if layout["component_area_mm2"] < SQUARE_DENSITY_LIMIT * block:
+                waste[k] = block - layout["component_area_mm2"]
+    refined = list(layouts)
+    remaining = sum(waste.values())
+    for k in sorted(waste, key=waste.get, reverse=True):
+        now = monotonic()
+        if until - now < SQUARE_MIN_ATTEMPT * .75:
+            break
+        share = waste[k] / remaining if remaining else 1.
+        remaining -= waste[k]
+        try:
+            refined[k] = _refine_sheet(layouts[k], by_id, config, now + max(SQUARE_MIN_ATTEMPT, (until - now) * share))
+        except (NestingError, GEOSException):
+            continue
+    return refined, excluded, summary
 
 
 def validate_layout(layouts, spacing_mm=0, kerf_mm=0, sheet_margin_mm=0):
