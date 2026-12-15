@@ -534,6 +534,7 @@ function renderNesting() {
   $("#summary-parts").textContent = summary.placed_count;
   $("#summary-area").textContent = areaLabel(summary.component_area_mm2);
   $("#summary-waste").textContent = areaLabel(summary.unused_area_mm2);
+  $("#summary-utilization").textContent = scrapLabel(summary.utilization_percent ?? 0);
   $("#summary-scrap").textContent = scrapLabel(summary.scrap_percent ?? 100 - summary.utilization_percent);
   $("#sheet-select").innerHTML = result.layouts.map((layout) =>
     `<option value="${layout.sheet_number}">Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)} · ${layout.sheet_length_mm} × ${layout.sheet_width_mm}</option>`).join("");
