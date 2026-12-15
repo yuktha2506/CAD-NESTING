@@ -1,10 +1,3 @@
-"""Read scale and material from a drawing's title block, and check the scale.
-
-PDF coordinates are points (1/72 inch). A drawing exported at true paper size with
-``SCALE n:m`` in its title block has ``mm per point = 25.4 / 72 * m / n``. The scale is
-only trusted when the page is a standard ISO sheet, and it is *confirmed* when the size
-of the extracted outline matches dimensions printed on the drawing.
-"""
 import re
 
 POINT_MM = 25.4 / 72
