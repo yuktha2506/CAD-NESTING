@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from uuid import uuid4
-
 from sqlalchemy import func
 
 from app.config import DRAWING_WORKERS, MAX_ARCHIVE_FILES, MAX_UNPACKED_BYTES, STORAGE_DIR
