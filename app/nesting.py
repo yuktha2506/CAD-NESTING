@@ -700,6 +700,166 @@ def _aligned_layout(parts, clearance, length, width, deadline, strategy, sweep=F
     return sheets
 
 
+def _row_pitch(first, second, clearance, vertical, deadline):
+    """Find a safe advance along one common baseline, including sloped edges."""
+    low, high = 0., first.bounds[2 + vertical] + clearance
+    while high - low > 1e-5:
+        if monotonic() >= deadline:
+            raise PackingTimeout("Row search timed out.")
+        middle = (low + high) / 2
+        shifted = _translated(second, 0, middle) if vertical else _translated(second, middle, 0)
+        if _separated(first, shifted, clearance):
+            high = middle
+        else:
+            low = middle
+    return high
+
+
+def _horizontal_layout(parts, clearance, length, width, deadline):
+    """Build left-to-right rows of similar height, keeping each row on one baseline."""
+    options = {}
+    for i, part in enumerate(parts):
+        straight = [item for item in part[5] if not _off_axis(item[0])] or part[5]
+        height = min(shape.bounds[3] for _, shape, _ in straight)
+        options[i] = [(angle, shape) for angle, shape, _ in straight if shape.bounds[3] <= height + 1e-7]
+
+    def dimensions(i):
+        w, h = options[i][0][1].bounds[2:]
+        return round(h, 5), round(w, 5)
+
+    order = sorted(options, key=dimensions, reverse=True)
+    pitches = {}
+
+    def advance(i, a, j, b):
+        key = i, a, j, b
+        if key not in pitches:
+            pitches[key] = _row_pitch(parts[i][4][a], parts[j][4][b], clearance, False, deadline)
+        return pitches[key]
+
+    sheets = []
+    row = PackedSheet()
+    skyline = []
+    y = 0.
+    for i in order:
+        for remaining in range(parts[i][3], 0, -1):
+            if monotonic() >= deadline:
+                raise PackingTimeout("Horizontal row search timed out.")
+            choices = []
+            for angle, shape in options[i]:
+                w = shape.bounds[2]
+                x = 0.
+                if row.placements:
+                    j, prev, left, _ = row.placements[-1]
+                    x = left + advance(j, prev, i, angle)
+                    # A deep notch can reach past the preceding part.
+                    if not _fits(_translated(shape, x, 0), row, clearance):
+                        x = row.used_length + clearance
+                # Look ahead one copy to choose the tighter end of a tapered pair.
+                reach = w
+                if remaining > 1:
+                    reach = min(advance(i, angle, i, b) + other.bounds[2] for b, other in options[i])
+                choices.append((x + w > length + 1e-7, x + reach, x, angle, shape))
+            overflow, _, x, angle, shape = min(choices, key=lambda item: item[:4])
+            # Keep a run of small copies together when it fits on a fresh line.
+            run = remaining * (shape.bounds[2] + clearance) - clearance
+            fresh = (remaining == parts[i][3] and remaining >= 3 and row.placements
+                     and run <= length and x + run > length)
+            if overflow or fresh:
+                row = PackedSheet()
+                _, _, _, angle, shape = min(choices, key=lambda item: (item[1] - item[2], item[3]))
+                # Start a shorter row above the low end of the previous row if
+                # the entire remaining span is clear from there to the right edge.
+                x = 0.
+                highest = max(top for top, _ in skyline)
+                for top, right in sorted(skyline, reverse=True):
+                    y = top + clearance
+                    if max(x, right + clearance) + shape.bounds[2] > length + 1e-7:
+                        break
+                    x = max(x, right + clearance)
+                if fresh or y + shape.bounds[3] > highest + 1e-7:
+                    x, y = 0., highest + clearance
+                skyline = [(top, right) for top, right in skyline if top + clearance > y]
+            if not sheets or y + shape.bounds[3] > width + 1e-7:
+                sheets.append([])
+                skyline = []
+                row = PackedSheet()
+                x = y = 0.
+            row.add((i, angle, x, 0.), _translated(shape, x, 0.), [])
+            skyline.append((y + shape.bounds[3], x + shape.bounds[2]))
+            sheets[-1].append((i, angle, x, y))
+    return sheets
+
+
+def _repeat_rows(parts, clearance, length, width, deadline, vertical=False):
+    """Pack alternating runs as single rectangles, then restore the individual contours."""
+    batches, expansion = [], []
+    capacity = width if vertical else length
+    grouped = False
+    for index, part in enumerate(parts):
+        quantity = part[3]
+        best = None
+        if quantity >= 3:
+            profiles = {angle: shape for angle, shape, contacts in part[5] if contacts}
+            for angle, first in profiles.items():
+                turn = _angle_key(angle + 180)
+                if turn not in profiles or turn < angle:
+                    continue
+                second = profiles[turn]
+                span = max(first.bounds[2 + vertical], second.bounds[2 + vertical])
+                depth = max(first.bounds[3 - vertical], second.bounds[3 - vertical])
+                forward = _row_pitch(first, second, clearance, vertical, deadline)
+                backward = _row_pitch(second, first, clearance, vertical, deadline)
+                # Copies two positions apart must also clear each other.
+                period = max(span + clearance, forward + backward)
+                if period >= 1.99 * (span + clearance):
+                    continue
+                start, other, gap = (angle, turn, forward) if forward <= backward else (turn, angle, backward)
+                pairs = max(0, int((capacity - span + 1e-7) // period))
+                count = min(quantity, 2 * pairs + 1 + int(pairs * period + gap + span <= capacity + 1e-7))
+                if count < 3:
+                    continue
+                extent = ((count - 1) // 2) * period + (gap if count % 2 == 0 else 0) + span
+                key = (extent * depth / count, -count, depth, start)
+                if best is None or key < best[0]:
+                    best = key, count, extent, depth, start, other, gap, period
+        if best:
+            grouped = True
+            _, count, extent, depth, start, other, gap, period = best
+            members = []
+            for j in range(count):
+                offset = (j // 2) * period + (gap if j % 2 else 0.)
+                members.append((other if j % 2 else start, 0. if vertical else offset, offset if vertical else 0.))
+            envelope = box(0, 0, depth, extent) if vertical else box(0, 0, extent, depth)
+            batches.append((*part[:2], envelope, quantity // count, {0: envelope}, [(0, envelope, [])]))
+            expansion.append((index, [members]))
+            quantity %= count
+        elif quantity == 2:
+            # Large matching panels can also nest head-to-tail above a row.
+            patterns = _pair_footprints(part[5][:FREE_ROTATION_PAIR_ANGLES], clearance, length, width, deadline)
+            if patterns:
+                grouped = True
+                options = [(j, shape, []) for j, (shape, _) in enumerate(patterns)]
+                batches.append((*part[:2], options[0][1], 1, {j: s for j, s, _ in options}, options))
+                expansion.append((index, [members for _, members in patterns]))
+                continue
+        if quantity:
+            batches.append((*part[:3], quantity, *part[4:]))
+            expansion.append((index, None))
+    if not grouped:
+        return
+    for strategy in (0, 1, 4):
+        layout = _aligned_layout(batches, clearance, length, width, deadline, strategy)
+        result = []
+        for sheet in layout:
+            placements = []
+            for batch, angle, x, y in sheet:
+                index, patterns = expansion[batch]
+                members = patterns[angle] if patterns else [(angle, 0, 0)]
+                placements.extend((index, a, x + dx, y + dy) for a, dx, dy in members)
+            result.append(placements)
+        yield result
+
+
 def _settle(shape, x, y, sheet, clearance, step, deadline):
     """Slide a valid placement towards both stock edges using vector clearance tests."""
     while step >= .01 and monotonic() < deadline:
@@ -713,7 +873,8 @@ def _settle(shape, x, y, sheet, clearance, step, deadline):
     return x, y
 
 
-def _raster_layout(parts, order, clearance, length, width, deadline, mode=0, max_angles=40):
+def _raster_layout(parts, order, clearance, length, width, deadline, mode=0, max_angles=40,
+                   prefer_half_turn=False):
     """First-fit nesting of the real part outlines at every allowed angle.
 
     Each sheet keeps a raster of the occupied area (cut-outs inside parts stay free, so smaller parts can sit in
@@ -775,7 +936,10 @@ def _raster_layout(parts, order, clearance, length, width, deadline, mode=0, max
                 key = (y + h, x + w) if mode == 0 else (x + w, y + h)
                 candidates.append((key, angle, shape, contacts, x, y, w, h))
         # Verify the best raster positions with the exact outlines; only the winner is slid into contact.
-        for _, angle, shape, contacts, x, y, w, h in sorted(candidates, key=lambda item: (item[0], item[1])):
+        # Equal bounding boxes can expose very different pockets for the next part.
+        offset = 180 if prefer_half_turn else 0
+        for _, angle, shape, contacts, x, y, w, h in sorted(
+                candidates, key=lambda item: (item[0], (item[1] + offset) % 360)):
             if monotonic() >= deadline:
                 raise PackingTimeout("Raster layout search timed out.")
             x, y = min(x, length - w), min(y, width - h)
@@ -845,27 +1009,43 @@ def _raster_orders(parts):
         yield order
 
 
-def _layout_score(sheets, parts):
+def _off_axis(angle):
+    return abs(angle - round(angle / 90) * 90) > 1e-6
+
+
+def _layout_score(sheets, parts, length=None):
     used = 0.0
+    strip = 0.0
+    aligned = 0
     spread = 0.0
     tilted = 0
     for placements in sheets:
         right = top = 0.0
+        lines = set()
         for part_index, angle, x, y in placements:
             bounds = parts[part_index][4][angle].bounds
+            # Count shared baselines for repeated parts, including half turns.
+            row = (part_index, round(angle % 180, 5), 'y', round(y, 3))
+            column = (part_index, round(angle % 180, 5), 'x', round(x, 3))
+            aligned += int(row in lines) + .25 * int(column in lines)
+            lines.update((row, column))
             spread += x + y + (bounds[2] + bounds[3]) / 2
-            if abs(angle - round(angle / 90) * 90) > 1e-6:
-                tilted += bounds[2] * bounds[3]
+            tilted += int(_off_axis(angle))
             right, top = max(right, x + bounds[2]), max(top, y + bounds[3])
         used += right * top
-    return len(sheets), round(used, 3), round(spread, 3), round(tilted, 3)
+        strip += (length or right) * top
+    # Reward a continuous offcut above the nest while still charging for gaps
+    # within its bounding rectangle. Sheet count always takes precedence.
+    count = max(1, sum(map(len, sheets)))
+    cost = (.72 * used + .28 * strip) * (1 + (.08 * tilted - .04 * aligned) / count)
+    return len(sheets), round(cost, 3), round(used, 3), tilted, -aligned, round(spread, 3)
 
 
 def _compact_remnant(placements, parts, clearance, length, width, deadline):
     """Repack a partially emptied sheet to expose a continuous strip of stock."""
     indices = [p[0] for p in placements]
     singles = [(*parts[i][:3], 1, *parts[i][4:]) for i in indices]
-    best = _layout_score([placements], parts)
+    best = _layout_score([placements], parts, length)
     for strategy in range(6):
         for sweep in (False, True):
             try:
@@ -874,10 +1054,11 @@ def _compact_remnant(placements, parts, clearance, length, width, deadline):
                 return placements
             if len(candidate) != 1:
                 continue
-            score = _layout_score(candidate, singles)
+            restored = [(indices[i], a, x, y) for i, a, x, y in candidate[0]]
+            score = _layout_score([restored], parts, length)
             if score < best:
                 best = score
-                placements = [(indices[i], a, x, y) for i, a, x, y in candidate[0]]
+                placements = restored
     return placements
 
 
@@ -886,9 +1067,7 @@ def _fill_contour_gaps(layout, parts, clearance, length, width, deadline):
     import cv2
     import numpy as np
 
-    cell = max(length, width) / 220
-
-    def paint(mask, shape):
+    def paint(mask, shape, cell):
         polygons = [shape] if shape.geom_type == "Polygon" else shape.geoms
         for polygon in polygons:
             rings = [np.rint(np.asarray(ring.coords) / cell).astype(np.int32)
@@ -911,48 +1090,61 @@ def _fill_contour_gaps(layout, parts, clearance, length, width, deadline):
             old_shape = parts[i][4][old_angle]
             limit_x = max(limit_x, old_x + old_shape.bounds[2])
             limit_y = max(limit_y, old_y + old_shape.bounds[3])
+        if parts[i][2].area > limit_y * limit_x - target.area + 1e-7:
+            return False
+        # Use the occupied region as the scale, so small jobs on large stock
+        # retain enough resolution to see their notches and internal cutouts.
+        cell = max(limit_x, limit_y) / 320
         if target not in masks:
             mask = np.zeros((int(limit_y / cell) + 1, int(limit_x / cell) + 1), np.uint8)
             for shape in target.shapes:
-                paint(mask, shape)
+                paint(mask, shape, cell)
             radius = int(clearance / cell)
             if radius:
+                if radius >= max(mask.shape):
+                    return False
                 mask = cv2.dilate(mask, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8))
             masks[target] = mask
         mask = masks[target]
-        if parts[i][2].area > limit_y * limit_x - target.area + 1e-7:
-            return False
 
-        def rank(x, y, w, h):
+        def rank(angle, x, y, w, h):
             return (max(target.used_length, x + w) * max(target.used_width, y + h),
-                    x + y + (w + h) / 2)
+                    _off_axis(angle), y + h, x + w)
 
         best = None
         if current:
             # The original location may be in a slot too tight for the raster to see.
             x, y = _settle(old_shape, old_x, old_y, target, clearance, cell * 4, until)
-            best = rank(x, y, *old_shape.bounds[2:]), (i, old_angle, x, y), old_shape
+            best = rank(old_angle, x, y, *old_shape.bounds[2:]), (i, old_angle, x, y), old_shape
         for angle, shape, _ in [*parts[i][5], *parts[i][5].extra]:
             if monotonic() >= until:
                 break
             w, h = shape.bounds[2:]
-            if w > limit_x or h > limit_y or (best and rank(0, 0, w, h) >= best[0]):
+            if w > limit_x or h > limit_y or (best and rank(angle, 0, 0, w, h) >= best[0]):
                 continue
             template = np.zeros((int(h / cell) + 1, int(w / cell) + 1), np.uint8)
-            paint(template, shape)
+            paint(template, shape, cell)
             overlap = cv2.matchTemplate(mask, template, cv2.TM_CCORR)
-            # Check both edges of the free region, including tall, narrow pockets.
+            # Sample the lower-left corners of distinct pockets as well as the
+            # first few cells. Adjacent samples alone often hit the same obstacle.
             free = overlap < .5
-            rows, cols = np.nonzero(free)
-            left, bottom = np.nonzero(free.T)
-            for row, col in [*zip(rows[:6], cols[:6]), *zip(bottom[:6], left[:6])]:
+            corners = free.copy()
+            corners[1:] &= ~free[:-1]
+            corners[:, 1:] &= ~free[:, :-1]
+            rows, cols = np.nonzero(corners)
+            for row, col in zip(rows[:12], cols[:12]):
                 x, y = float(col) * cell, float(row) * cell
-                score = rank(x, y, w, h)
+                score = rank(angle, x, y, w, h)
                 if x + w > limit_x or y + h > limit_y or (best and score >= best[0]):
                     continue
-                placed = _translated(shape, x, y)
-                if _fits(placed, target, clearance):
-                    best = score, (i, angle, x, y), shape
+                for dx, dy in ((0, 0), (cell, 0), (0, cell), (cell, cell)):
+                    nx, ny = x + dx, y + dy
+                    score = rank(angle, nx, ny, w, h)
+                    if nx + w > limit_x or ny + h > limit_y or (best and score >= best[0]):
+                        continue
+                    if _fits(_translated(shape, nx, ny), target, clearance):
+                        best = score, (i, angle, nx, ny), shape
+                        break
         if best:
             _, (_, angle, x, y), shape = best
             x, y = _settle(shape, x, y, target, clearance, 2 * cell, until)
@@ -1003,16 +1195,48 @@ def _fill_contour_gaps(layout, parts, clearance, length, width, deadline):
     return [sheet.placements for sheet in sheets if sheet.placements]
 
 
-def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
-    """Pack with every angle strategy and keep the layout that needs the fewest sheets."""
+def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
+    """Use horizontal rows as a baseline, then search for tighter contour fits."""
+    if not parts:
+        return [], parts
+    best = None
+    try:
+        horizontal = _horizontal_layout(parts, clearance, length, width, min(deadline, monotonic() + 2))
+        score = _layout_score(horizontal, parts, length)
+        best = score, horizontal, parts
+        area = sum(part[2].area * part[3] for part in parts)
+        # Skip further search only for a nearly solid strip, not just a low sheet count.
+        if len(horizontal) == 1 and area >= .985 * length * max(
+                y + parts[i][4][a].bounds[3] for i, a, _, y in horizontal[0]):
+            return horizontal, parts
+    except PackingTimeout:
+        pass
     if not fallback_parts:
-        return _pack_group(parts, clearance, length, width, deadline), parts
+        try:
+            baseline = _pack_group(parts, clearance, length, width, deadline)
+            score = _layout_score(baseline, parts, length)
+            if best is None or score < best[0]:
+                best = score, baseline, parts
+        except PackingTimeout:
+            if best is None:
+                raise
+    if any(part[3] >= 3 for part in parts):
+        row_deadline = min(deadline, monotonic() + 2)
+        try:
+            for vertical in (False, True):
+                for candidate in _repeat_rows(parts, clearance, length, width, row_deadline, vertical):
+                    score = _layout_score(candidate, parts, length)
+                    if best is None or score < best[0]:
+                        best = score, candidate, parts
+        except PackingTimeout:
+            pass
+    if not fallback_parts:
+        return best[1], parts
     count = sum(part[3] for part in parts)
     gap_budget = min(20, max(0, deadline - monotonic()) * .45) if count > 1 else 0
     deadline -= gap_budget
     start = monotonic()
     first_deadline = start + .5 * (deadline - start)
-    best = None
     # Keep a fast, orderly baseline before spending the budget on contour searches.
     for trial in range(30):
         sweep = trial % 2 == 1
@@ -1022,11 +1246,35 @@ def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
                                         trial // 2, sweep)
         except PackingTimeout:
             break
-        score = _layout_score(candidate, aligned)
+        score = _layout_score(candidate, aligned, length)
         if best is None or score < best[0]:
             best = score, candidate, aligned
-    # Free-angle placement of the real outlines: turns parts to fill gaps and the windows of other parts.
+    # Try several orders with straight outlines first. Otherwise a slightly lower
+    # diagonal placement can win every local choice and leave a jagged frontier.
     raster_deadline = monotonic() + min(20, max(0, deadline - monotonic()) * .3) if len(parts) > 1 else 0
+    straight_deadline = monotonic() + max(0, raster_deadline - monotonic()) * .35
+    if len(parts) > 1 and monotonic() < straight_deadline:
+        straight = []
+        for part in parts:
+            options = _Footprints(item for item in part[5] if not _off_axis(item[0]))
+            straight.append((*part[:5], options or _Footprints(part[5][:1])))
+        seen = set()
+        try:
+            for trial, order in enumerate(_raster_orders(straight)):
+                if trial >= 12 or len(seen) >= 5 or monotonic() >= straight_deadline:
+                    break
+                if tuple(order) in seen:
+                    continue
+                seen.add(tuple(order))
+                for mode, turn in ((0, False), (0, True), (1, False)):
+                    candidate = _raster_layout(straight, order, clearance, length, width, straight_deadline,
+                                               mode, prefer_half_turn=turn)
+                    score = _layout_score(candidate, parts, length)
+                    if best is None or score < best[0]:
+                        best = score, candidate, parts
+        except (PackingTimeout, ImportError):
+            pass
+    # Keep free angles available for tight pockets and reductions in sheet count.
     lower_bound = max(1, ceil(sum(part[2].area * part[3] for part in parts) / (length * width)))
     stale = 0
     try:
@@ -1036,7 +1284,7 @@ def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
                     tries >= 2 and best and best[0][0] <= lower_bound):
                 break
             candidate = _raster_layout(parts, order, clearance, length, width, raster_deadline, mode=tries % 2)
-            score = _layout_score(candidate, parts)
+            score = _layout_score(candidate, parts, length)
             if best is None or score < best[0]:
                 best, stale = (score, candidate, parts), 0
             else:
@@ -1052,15 +1300,191 @@ def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
             if best is None and candidate_parts is parts:
                 raise
             continue
-        score = _layout_score(candidate, candidate_parts)
+        score = _layout_score(candidate, candidate_parts, length)
         if best is None or score < best[0]:
             best = score, candidate, candidate_parts
     if gap_budget > 0:
         compact = _fill_contour_gaps(best[1], parts, clearance, length, width,
                                      min(deadline + gap_budget, monotonic() + gap_budget))
-        if _layout_score(compact, parts) < best[0]:
+        if _layout_score(compact, parts, length) < best[0]:
             return compact, parts
     return best[1], best[2]
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Tightening stage. A sheet that is not full is re-nested inside a smaller and smaller rectangle, so its parts end
+# up as one compact block and the rest of the sheet stays a single reusable offcut instead of being scattered
+# between parts. Every candidate is re-checked against the exact outlines, so nothing here can introduce an
+# overlap, a clearance violation or a part outside the sheet.
+# --------------------------------------------------------------------------------------------------------------
+SQUEEZE_SECONDS = 20
+SQUEEZE_SHARE = .2
+SQUEEZE_MIN_PARTS = 8          # small sets keep the engine's established row layout
+SQUEEZE_MIN_SAVING = .75      # keep the squeeze only if it cuts the length used by at least 25%
+
+
+def _extent(placements, parts):
+    """Right and top edge of the rectangle that encloses a sheet's placed parts."""
+    right = top = 0.0
+    for i, angle, x, y in placements:
+        bounds = parts[i][4][angle].bounds
+        right, top = max(right, x + bounds[2]), max(top, y + bounds[3])
+    return right, top
+
+
+def _sheet_is_valid(placements, parts, clearance, length, width):
+    """Exact check: inside the sheet, and every pair of outlines at least ``clearance`` apart."""
+    sheet = PackedSheet()
+    for i, angle, x, y in placements:
+        shape = _translated(parts[i][4][angle], x, y)
+        min_x, min_y, max_x, max_y = shape.bounds
+        if (min_x < -1e-7 or min_y < -1e-7 or max_x > length + 1e-7 or max_y > width + 1e-7
+                or not _fits(shape, sheet, clearance)):
+            return False
+        sheet.add((i, angle, x, y), shape, [])
+    return True
+
+
+def _is_loose(placements, parts, sheet_area):
+    """A sheet worth squeezing: several parts, well short of full, and not already a tight block."""
+    if len(placements) < SQUEEZE_MIN_PARTS:
+        return False
+    area = sum(parts[i][2].area for i, *_ in placements)
+    right, top = _extent(placements, parts)
+    return area < .8 * sheet_area and area < .9 * right * top
+
+
+def _single_sheet_layouts(singles, clearance, length, width, until):
+    """Layouts of ``singles`` inside one length x width rectangle, from the fast packers.
+
+    Yields lists of sheets; callers keep only those with exactly one sheet. A packer that finds a part cannot
+    fit the rectangle at any orientation is skipped, and a packer that runs out of time ends the search.
+    """
+    for strategy in range(5):
+        for sweep in (False, True):
+            if monotonic() >= until:
+                return
+            try:
+                yield _aligned_layout(singles, clearance, length, width, until, strategy, sweep)
+            except PackingTimeout:
+                return
+            except (ValueError, IndexError):
+                continue
+    count = len(singles)
+    by_area = sorted(range(count), key=lambda index: -singles[index][2].area)
+    for vertical in (False, True):
+        for order in (list(range(count)), by_area):
+            if monotonic() >= until:
+                return
+            try:
+                yield [sheet.placements for sheet in _compact_layout(
+                    singles, order, clearance, length, width, vertical, count <= 24, until)]
+            except PackingTimeout:
+                return
+    # The raster packer follows the real outlines, so angled parts settle against each other. Filling along the
+    # length (mode 0) gives wide strips and filling up the width (mode 1) gives compact blocks; both are tried.
+    try:
+        straight = []
+        for part in singles:
+            options = _Footprints(item for item in part[5] if not _off_axis(item[0]))
+            straight.append((*part[:5], options or _Footprints(part[5][:1])))
+        orders = _raster_orders(singles) if count > 1 else iter(())
+        for trial, order in enumerate(orders):
+            if trial >= 2:
+                return
+            for pool in (straight, singles):
+                for mode, turn in ((1, False), (0, False), (1, True), (0, True)):
+                    if monotonic() >= until:
+                        return
+                    yield _raster_layout(pool, order, clearance, length, width, until, mode, prefer_half_turn=turn)
+    except (PackingTimeout, ImportError):
+        return
+
+
+def _consumed(placements, parts):
+    """(length, width) of stock a sheet's parts use; the strip of stock to their right stays reusable."""
+    return _extent(placements, parts)
+
+
+def _squeeze_sheet(placements, parts, clearance, length, width, deadline):
+    """Re-nest one sheet's parts as a compact block that uses as little of the sheet as possible.
+
+    The shortest length of the full-width plate comes first, since the rest of the plate stays as one reusable
+    offcut; the height of the block is then trimmed. The best valid result found is kept.
+    """
+    indices = [p[0] for p in placements]
+    singles = [(*parts[i][:3], 1, *parts[i][4:]) for i in indices]
+    area = sum(parts[i][2].area for i in indices)
+    best = list(placements)
+    container = [length, width]
+
+    def better(candidate, reference, axis):
+        right, top = _consumed(candidate, parts)
+        ref_right, ref_top = _consumed(reference, parts)
+        first, second = ((right, top), (ref_right, ref_top)) if axis == 0 else ((top, right), (ref_top, ref_right))
+        return first[0] < second[0] - 1 or (first[0] <= second[0] + 1 and first[1] < second[1] - 1)
+
+    for axis in (0, 1):
+        hi = min(_consumed(best, parts)[axis], container[axis])
+        lo = area / container[1 - axis]
+        probe, failed = hi * .85, False
+        for _ in range(6):
+            if monotonic() >= deadline or hi - lo < .02 * hi:
+                break
+            size = list(container)
+            size[axis] = probe = max(probe, lo)
+            until = min(deadline, monotonic() + max(.5, (deadline - monotonic()) / 2.5))
+            found = None
+            for sheets in _single_sheet_layouts(singles, clearance, size[0], size[1], until):
+                if len(sheets) != 1:
+                    continue
+                restored = [(indices[i], a, x, y) for i, a, x, y in sheets[0]]
+                if (found is None or better(restored, found, axis)) \
+                        and _sheet_is_valid(restored, parts, clearance, size[0], size[1]):
+                    found = restored
+            if found:
+                hi = min(hi, _consumed(found, parts)[axis])
+                if better(found, best, axis):
+                    best = found
+                probe = (lo + hi) / 2 if failed else hi * .85
+            else:
+                failed, lo = True, max(lo, probe)
+                probe = (lo + hi) / 2
+        container[axis] = min(container[axis], _consumed(best, parts)[axis])
+    # Re-arranging a sheet is only worth it for a real saving; small gains are not worth giving up the
+    # engine's usual row layout, which keeps long edges and copies of a part together.
+    if _consumed(best, parts)[0] > SQUEEZE_MIN_SAVING * _consumed(placements, parts)[0]:
+        return list(placements)
+    return best
+
+
+def _tighten_layout(layout, parts, clearance, length, width, deadline):
+    """Squeeze every loose sheet, least-filled work first, within the time that remains."""
+    loose = [k for k, sheet in enumerate(layout) if _is_loose(sheet, parts, length * width)]
+    deadline = min(deadline, monotonic() + SQUEEZE_SECONDS)
+    result = [list(sheet) for sheet in layout]
+    for number, k in enumerate(loose):
+        left = deadline - monotonic()
+        if left < .3:
+            break
+        try:
+            result[k] = _squeeze_sheet(result[k], parts, clearance, length, width,
+                                       monotonic() + left / (len(loose) - number))
+        except (PackingTimeout, GEOSException):
+            continue
+    return result
+
+
+def _pack_best(parts, fallback_parts, clearance, length, width, deadline):
+    """Find a complete layout, then use part of the time budget to tighten the sheets that are not full."""
+    reserve = min(SQUEEZE_SECONDS, max(0.0, deadline - monotonic()) * SQUEEZE_SHARE)
+    try:
+        layout, used_parts = _search_layouts(parts, fallback_parts, clearance, length, width, deadline - reserve)
+    except PackingTimeout:
+        if reserve <= 0:
+            raise
+        return _search_layouts(parts, fallback_parts, clearance, length, width, deadline)
+    return _tighten_layout(layout, used_parts, clearance, length, width, deadline), used_parts
 
 
 def _footprints(profiles, length, width, contacts):
