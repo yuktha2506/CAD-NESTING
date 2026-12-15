@@ -379,6 +379,7 @@ async function runNesting(event) {
     sheet_margin_mm: Number(form.get("sheet_margin_mm")),
     rotations,
     free_rotation: freeRotation,
+    compact_blocks: form.has("compact_blocks"),
     rotation_step_deg: Number(form.get("rotation_step_deg")) || 5,
     alternative_stock_sizes: alternatives.map((size) => ({
       sheet_length_mm: Number(size[1]), sheet_width_mm: Number(size[2]),
@@ -497,7 +498,11 @@ function renderSheet(resetView = true) {
   const margin = (layout.sheet_margin_mm || 0) + (layout.kerf_mm || 0) / 2;
   const boundary = margin > 0
     ? `<rect class="cutting-boundary" x="${margin}" y="${margin}" width="${length - 2 * margin}" height="${width - 2 * margin}"></rect>` : "";
-  svg.innerHTML = `<rect class="sheet-outline" x="0" y="0" width="${length}" height="${width}"></rect>` + boundary + layout.parts.map((part) => {
+  const reqL = layout.required_length_mm, reqW = layout.required_width_mm;
+  const required = reqL && reqW && (reqL < length - 1 || reqW < width - 1)
+    ? `<rect class="req-box" x="0" y="${width - reqW}" width="${reqL}" height="${reqW}"></rect>`
+      + `<text class="req-label" x="${reqL}" y="${width - reqW - 6}">REQ ${reqW} W × ${reqL} L</text>` : "";
+  svg.innerHTML = `<rect class="sheet-outline" x="0" y="0" width="${length}" height="${width}"></rect>` + boundary + required + layout.parts.map((part) => {
     const path = svgPath(part.geometry, width, part.contour_paths);
     const [minX, minY, maxX, maxY] = partBounds(part.geometry);
     const x = (minX + maxX) / 2;
@@ -547,6 +552,25 @@ function renderNesting() {
   }
   $("#sheet-downloads").innerHTML = planning ? "" : result.layouts.map((layout) =>
     `<a href="/api/jobs/${state.jobId}/nesting/${result.id}/sheets/${layout.sheet_number}/pdf" download><strong>Sheet ${layout.sheet_number} · ${escapeHtml(layout.thickness_mm)} mm · ${escapeHtml(layout.material)}</strong><span>${layout.sheet_length_mm} × ${layout.sheet_width_mm} mm · ${layout.placed_count} parts · ${layout.utilization_percent}% utilized</span><b>↓</b></a>`).join("");
+  const coverage = $("#bom-coverage");
+  coverage.classList.toggle("hidden", !summary.bom_parts);
+  coverage.textContent = summary.bom_parts
+    ? `Found drawings for ${summary.bom_parts - summary.bom_missing} of ${summary.bom_parts} BOM part numbers in ${summary.main_part_number}. ${summary.bom_missing} missing from the ZIP.`
+    : "";
+  if (summary.ungraded_sheets?.length) {
+    coverage.textContent += ` Confirm the material grade before cutting sheets ${summary.ungraded_sheets.join(", ")}.`;
+  }
+  if (summary.bom_shortfalls?.length) {
+    coverage.append(" Parts below BOM quantity (placed / required) ");
+    for (const row of summary.bom_shortfalls) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "source-button";
+      button.dataset.reviewDrawing = row.drawing_id;
+      button.textContent = `${row.part} (${row.placed}/${row.quantity})`;
+      coverage.append(button, " ");
+    }
+  }
   renderExclusions($("#excluded-list"), summary.excluded || []);
   const references = summary.references || [];
   $("#references").classList.toggle("hidden", !references.length);
@@ -564,6 +588,7 @@ function renderExclusions(element, excluded) {
   }
   element.innerHTML = `<strong>Excluded drawings (${excluded.length})</strong>` + [...byReason].map(([reason, names]) =>
     `<details><summary>${escapeHtml(reason)} (${names.length})</summary><ul>${names.map((item) =>
+      item.drawing_id?.startsWith("bom:") ? `<li>${escapeHtml(item.name)}</li>` :
       `<li><button class="source-button" type="button" data-review-drawing="${escapeHtml(item.drawing_id)}">${escapeHtml(item.name)}</button></li>`).join("")}</ul></details>`).join("");
 }
 
@@ -752,7 +777,7 @@ $("#retry-button").addEventListener("click", retryFailed);
 $("#delete-job-button").addEventListener("click", deleteJob);
 $("#sheet-select").addEventListener("change", (event) => { state.selectedSheet = Number(event.target.value); renderSheet(); });
 $("#fit-parts").addEventListener("click", fitParts);
-for (const selector of ["#excluded-list", "#nest-errors"]) {
+for (const selector of ["#excluded-list", "#nest-errors", "#bom-coverage"]) {
   $(selector).addEventListener("click", (event) => {
     const drawing = event.target.closest("[data-review-drawing]");
     if (!drawing) return;
