@@ -21,7 +21,7 @@ from shapely import affinity
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
-from app.config import MAX_NESTING_INSTANCES, MAX_UPLOAD_BYTES, NESTING_TIMEOUT_SECONDS, STORAGE_DIR
+from app.config import MAX_NESTING_INSTANCES, MAX_UPLOAD_BYTES, NESTING_TIMEOUT_SECONDS, SQUARE_REFINE_SECONDS, STORAGE_DIR
 from app.db import Base, engine, get_db, lock_storage
 from app.dxf_review import accepts_automatic_review, can_set_dxf_defaults
 from app.job_metadata import (
@@ -30,10 +30,11 @@ from app.job_metadata import (
 from app.models import Drawing, Job, NestingRun
 from app.nesting import (
     NestingError, PackingTimeout, _serialize_shape, _shape_from_record, manufacturing_offsets,
-    nest_parts, normalize_rotations, validate_layout,
+    nest_parts, normalize_rotations, refine_square_blocks, validate_layout,
 )
 from app.nesting_exclusions import MANUAL_REASON, blocking_flags, drawing_exclusion
-from app.part_series import series_exclusions
+from app.job_metadata import _stock_sizes, load_bom, profile_key
+from app.part_series import BOM_QUANTITY_FLAG, bom_key, resolve_bom, series_exclusions
 from app.pdf_export import generate_nesting_pdf
 from app.excel_export import generate_nesting_excel
 from app.processing import (
@@ -42,7 +43,7 @@ from app.processing import (
 
 logging.basicConfig(level=logging.INFO)
 STATIC_DIR = Path(__file__).parent / "static"
-LAYOUT_VERSION = 4
+LAYOUT_VERSION = 6
 STANDARD_WIDTHS_MM = (1500, 1800, 2000, 2500)
 DEFAULT_LENGTH_MM = 6300
 
@@ -93,10 +94,11 @@ class NestingConfig(BaseModel):
     sheet_margin_mm: float = Field(default=0, ge=0, le=10000, allow_inf_nan=False)
     rotations: list[float] = Field(default_factory=lambda: [0, 90, 180, 270], min_length=1, max_length=36)
     free_rotation: bool = True
+    compact_blocks: bool = True
     rotation_step_deg: float = Field(default=5, ge=1, le=90, allow_inf_nan=False)
     alternative_stock_sizes: list[StockSize] = Field(default_factory=list, max_length=4)
     all_groups: bool = False
-    # Nest only parts whose part number is in the series of the main part number (the assembly's number).
+    # Restrict nesting to the selected BOM, with a number series fallback.
     series_only: bool = True
     # Leave blank to detect the main part number from the assembly drawing or ZIP folder name.
     main_part_number: str | None = Field(default=None, max_length=255)
@@ -261,9 +263,51 @@ def _superseded_revisions(items):
     return superseded
 
 
+DEFAULT_GRADE = "E250"
+SPECIAL_MATERIAL_KEYWORDS = ("hardox", "hardon", "stainless")
+
+
+def _special_material_key(material):
+    """Normalized material name for Hardox, Hardon and stainless steel; None for every other material."""
+    text = " ".join(str(material or "").split()).casefold()
+    if any(word in text for word in SPECIAL_MATERIAL_KEYWORDS):
+        return text
+    return None
+
+
+def _nest_with_square_blocks(records, config):
+    """Nest ``records``, then use any time left in the budget to pack loose sheets into near-square blocks."""
+    deadline = config.get("_deadline", monotonic() + NESTING_TIMEOUT_SECONDS)
+    result = _nest_for_stock_options(records, {**config, "_deadline": deadline})
+    if not config.get("compact_blocks") or not result[0] or SQUARE_REFINE_SECONDS <= 0:
+        return result
+    try:
+        refined = refine_square_blocks(result, records, config, SQUARE_REFINE_SECONDS)
+    except Exception:  # noqa: BLE001 - refinement is an optional improvement and must never lose the layout
+        logger.warning("Near-square block refinement was skipped.", exc_info=True)
+        return result
+    if any(new is not old for new, old in zip(refined[0], result[0])):
+        # A tighter block may fit a smaller stock size than the one first chosen.
+        _use_smaller_stock(refined, _stock_size_options(config), config)
+    return refined
+
+
+def _stock_size_options(config):
+    if config.get("sheet_width_mm") is None:
+        _, margin = manufacturing_offsets(config.get("spacing_mm", 5), config.get("kerf_mm", 0),
+                                          config.get("sheet_margin_mm", 0))
+        return [(config.get("sheet_length_mm", DEFAULT_LENGTH_MM), w) for w in STANDARD_WIDTHS_MM if w > 2 * margin]
+    sizes = [(config["sheet_length_mm"], config["sheet_width_mm"])]
+    for option in config.get("alternative_stock_sizes", []):
+        size = (option["sheet_length_mm"], option["sheet_width_mm"])
+        if size not in sizes:
+            sizes.append(size)
+    return sizes
+
+
 def _nest_group_task(records, config):
     """Nest one thickness group with its own time budget (runs in this or a worker process)."""
-    return _nest_for_stock_options(records, {**config, "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS})
+    return _nest_with_square_blocks(records, {**config, "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS})
 
 
 def _nest_groups(configs, record_groups):
@@ -285,7 +329,7 @@ def _nest_by_material_group(records, config):
     if sum(record.get("quantity") or 0 for record in records if record.get("geometry")) > MAX_NESTING_INSTANCES:
         raise NestingError(f"This job exceeds the configured limit of {MAX_NESTING_INSTANCES} component instances.")
     if not config["all_groups"]:
-        return _nest_for_stock_options(records, config)
+        return _nest_with_square_blocks(records, config)
     groups = {}
     excluded = []
     for record in records:
@@ -325,13 +369,16 @@ def _nest_by_material_group(records, config):
                 "reason": f"Missing {', '.join(missing)}.",
             })
             continue
-        # All parts of one thickness share sheets; a new sheet starts only when the stock is full.
-        groups.setdefault(float(thickness), (None, float(thickness), []))[2].append(record)
+        # One group per thickness, so same-thickness parts share sheets and fill each other's gaps.
+        # Hardox, Hardon and stainless steel are the exception: each such material is nested on its own
+        # sheets, separately for every thickness.
+        key = (float(thickness), _special_material_key(material) or "")
+        groups.setdefault(key, (None, float(thickness), []))[2].append(record)
 
     layouts = []
     total_area = 0.0
     component_area = 0.0
-    ordered = sorted(groups.values(), key=lambda group: group[1])
+    ordered = [groups[key] for key in sorted(groups)]
     group_configs = [{**config, "material": material, "thickness_mm": thickness, "all_groups": False}
                      for material, thickness, _ in ordered]
     results = _nest_groups(group_configs, [group[2] for group in ordered])
@@ -367,7 +414,7 @@ def _nest_auto_width(records, config):
     # components. Most groups can be trimmed to their final width immediately.
     def pack(width, until):
         result = nest_parts(records, {**config, "sheet_length_mm": length,
-                                     "sheet_width_mm": width, "_deadline": until})
+                                     "sheet_width_mm": width, "_deadline": until, "_stock_sizes": sizes})
         _use_smaller_stock(result, sizes, config)
         return result
 
@@ -415,7 +462,7 @@ def _nest_for_stock_options(records, config):
     for length, width in sizes:
         try:
             candidate = nest_parts(records, {**config, "sheet_length_mm": length, "sheet_width_mm": width,
-                                             "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS})
+                                             "_deadline": monotonic() + NESTING_TIMEOUT_SECONDS, "_stock_sizes": sizes})
         except PackingTimeout:
             if best is None or not best[1][0]:
                 raise
@@ -644,13 +691,13 @@ def list_drawings(
         Drawing.job_id == job_id, Drawing.extension == "dxf", Drawing.status.in_(("processed", "review")),
         func.json_array_length(Drawing.geometry) > 0,
     ))
-    profiles = {(drawing_folder(name), drawing_identity(name)) for name in profile_names}
+    profiles = {profile_key(name) for name in profile_names}
     rows = []
     for item in items:
         row = _drawing_json(item)
         row["reference_only"] = item.extension == "pdf" and (
             ASSEMBLY_REFERENCE_FLAG in (item.review_flags or [])
-            or (drawing_folder(item.source_name), drawing_identity(item.source_name)) in profiles
+            or profile_key(item.source_name) in profiles
         )
         rows.append(row)
     return {"total": total, "offset": offset, "limit": limit, "items": rows}
@@ -667,10 +714,14 @@ def update_drawing(job_id: str, drawing_id: str, update: DrawingUpdate, db: Sess
     has_updates = bool(values)
     manual_exclusion = values.pop("exclude_from_nesting", None)
     try:
+        quantity_changed = "quantity" in values and values["quantity"] != drawing.quantity
         _update_drawing(drawing, values)
         if "thickness_mm" in update.model_fields_set:
             drawing.review_flags = [flag for flag in (drawing.review_flags or [])
                                     if not flag.startswith((THICKNESS_SOURCE, LEGACY_THICKNESS_SOURCE))]
+        if quantity_changed:
+            drawing.review_flags = [flag for flag in (drawing.review_flags or [])
+                                    if not flag.startswith(BOM_QUANTITY_FLAG)]
         if manual_exclusion is not None:
             flags = [flag for flag in (drawing.review_flags or []) if flag != MANUAL_REASON]
             drawing.review_flags = [*flags, MANUAL_REASON] if manual_exclusion else flags
@@ -841,14 +892,33 @@ def retry_failed(job_id: str, background_tasks: BackgroundTasks, db: Session = D
     return {"job_id": job_id, "status": "retry_queued", "retryable_files": retryable_count, "execution_mode": "local"}
 
 
+def _matching_plate_labels(drawings):
+    """Collect explicit plate stock from PDF material cells, keyed by part AND revision."""
+    labels = {}
+    for drawing in drawings:
+        if (drawing.extension != "pdf" or not drawing.material or not drawing.thickness_mm
+                or ASSEMBLY_REFERENCE_FLAG in (drawing.review_flags or [])
+                or SECTION_STOCK_FLAG in (drawing.review_flags or [])):
+            continue
+        if _stock_sizes(drawing.material) == {(drawing.thickness_mm, "plate")}:
+            key = profile_key(drawing.source_name)
+            labels.setdefault(key, set()).add(drawing.thickness_mm)
+    return labels
+
+
 @app.post("/api/jobs/{job_id}/nesting")
 def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get_db)):
     job = _get_job_or_404(db, job_id)
     if job.status in ACTIVE_JOB_STATUSES:
         raise HTTPException(status_code=409, detail="Wait for drawing processing to finish before nesting.")
     drawings = db.query(Drawing).filter(Drawing.job_id == job_id).all()
+    bom_rows = load_bom(job.archive_path) if config.series_only and job.archive_path else []
+    try:
+        main_part_number, required = resolve_bom(bom_rows, config.main_part_number)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     dxf_profiles = {
-        (drawing_folder(item.source_name), drawing_identity(item.source_name))
+        profile_key(item.source_name)
         for item in drawings if item.extension == "dxf" and item.geometry and item.status in ("processed", "review")
     }
     references = {}
@@ -858,7 +928,7 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
             reference = (
                 ASSEMBLY_REFERENCE_FLAG if ASSEMBLY_REFERENCE_FLAG in (item.review_flags or []) else
                 "The matching DXF supplies the cut profile."
-                if (drawing_folder(item.source_name), drawing_identity(item.source_name)) in dxf_profiles else None
+                if profile_key(item.source_name) in dxf_profiles else None
             )
             if reference:
                 references[item.id] = {"drawing_id": item.id, "name": item.source_name, "reason": reference}
@@ -871,16 +941,29 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
         elif config.planning_preview and item.extension != "dxf":
             excluded_by_id[item.id] = {"drawing_id": item.id, "name": item.source_name,
                                        "reason": "The planning preview uses DXF cut profiles."}
-    main_part_number = None
+    items = [{"id": item.id, "source_name": item.source_name, "part_number": item.part_number,
+              "review_flags": item.review_flags} for item in drawings if item.status != "unsupported"]
+    matched = {}
+    if required:
+        matched = {item["id"]: bom_key(item, required) for item in items}
+        missing = required.keys() - set(matched.values())
+        for key in sorted(missing):
+            part, quantity = required[key]["part"], required[key]["quantity"]
+            entry_id = f"bom:{part}"
+            excluded_by_id[entry_id] = {
+                "drawing_id": entry_id, "name": part,
+                "reason": f"Listed in the bill of materials of {main_part_number}"
+                          f"{f' (quantity {quantity})' if quantity else ''}, but no drawing file for this part "
+                          "number was found in the ZIP."}
     if config.series_only:
-        main_part_number, outside_series = series_exclusions([
-            {"id": item.id, "source_name": item.source_name, "part_number": item.part_number,
-             "review_flags": item.review_flags} for item in drawings if item.status != "unsupported"
-        ], config.main_part_number)
-        for drawing_id, reason in outside_series.items():
-            if drawing_id not in references and drawing_id not in excluded_by_id:
-                name = next(item.source_name for item in drawings if item.id == drawing_id)
-                excluded_by_id[drawing_id] = {"drawing_id": drawing_id, "name": name, "reason": reason}
+        main_part_number, outside_series = series_exclusions(
+            items, config.main_part_number, bom_rows, resolved=(main_part_number, required),
+        )
+        for item in items:
+            drawing_id = item["id"]
+            if drawing_id in outside_series and drawing_id not in references and drawing_id not in excluded_by_id:
+                excluded_by_id[drawing_id] = {"drawing_id": drawing_id, "name": item["source_name"],
+                                              "reason": outside_series[drawing_id]}
     # Only the latest revision of each drawing is nested, even when that revision is excluded for another reason.
     superseded = _superseded_revisions([
         {"id": item.id, "source_name": item.source_name, "extension": item.extension,
@@ -889,26 +972,72 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
     for drawing_id, entry in superseded.items():
         if drawing_id not in references:
             excluded_by_id[drawing_id] = entry
-    records = [
-        {
+    plate_labels = _matching_plate_labels(drawings) if required else {}
+    records = []
+    selected = {}
+    for item in drawings:
+        if item.id in references or item.id in excluded_by_id:
+            continue
+        key = matched.get(item.id)
+        demand = required.get(key)
+        if demand:
+            revision = profile_key(item.source_name)[1]
+            if revision and demand["revisions"] and revision not in demand["revisions"]:
+                excluded_by_id[item.id] = {
+                    "drawing_id": item.id, "name": item.source_name,
+                    "reason": f"Drawing revision {revision} differs from the BOM revision "
+                              f"{', '.join(sorted(demand['revisions']))}. Review the revision before nesting.",
+                }
+                continue
+            # Multiple folders can supply the same profile. Prefer a file beside its BOM.
+            local = any(drawing_folder(src) == drawing_folder(item.source_name) for src in demand["sources"])
+            rank = (bool(item.geometry), item.extension == "dxf", item.review_confirmed,
+                    bool(item.material), bool(item.scale_mm_per_unit), local, item.source_name)
+            if key in selected:
+                previous_rank, previous = selected[key]
+                duplicate = item if rank <= previous_rank else previous
+                references[duplicate.id] = {"drawing_id": duplicate.id, "name": duplicate.source_name,
+                                            "reason": "Another file supplies this BOM component's cut profile."}
+                if duplicate is item:
+                    continue
+            selected[key] = (rank, item)
+    for item in drawings:
+        if item.id in excluded_by_id or item.id in references:
+            continue
+        demand = required.get(matched.get(item.id))
+        quantity, thickness = item.quantity, item.thickness_mm
+        if demand:
+            automatic_quantity = any(flag.startswith(BOM_QUANTITY_FLAG) for flag in item.review_flags or [])
+            if automatic_quantity or (quantity is None and not item.review_confirmed):
+                quantity = demand["quantity"]
+            if thickness is None and not item.review_confirmed and len(demand["thicknesses"]) == 1:
+                thickness = next(iter(demand["thicknesses"]))
+        # A drawing that states no material grade is treated as E250.
+        material = item.material or DEFAULT_GRADE
+        unspecified = False
+        verified_pdf = (demand and item.extension == "pdf"
+                        and any(flag.startswith("Info: Full-size vector page") for flag in item.review_flags or [])
+                        and all(flag.startswith("Duplicate geometry of ") for flag in blocking_flags(item.review_flags)))
+        records.append({
             "id": item.id,
             "source_name": item.source_name,
-            "part_number": item.part_number,
+            "part_number": demand["part"] if demand else item.part_number,
             "component_name": item.component_name,
             "length_mm": item.length_mm,
             "width_mm": item.width_mm,
-            "thickness_mm": item.thickness_mm,
-            "quantity": item.quantity,
-            "material": item.material or ("Unspecified material" if config.planning_preview else None),
+            "thickness_mm": thickness,
+            "quantity": quantity,
+            "material": material,
+            "grade_unspecified": unspecified,
             "scale_mm_per_unit": item.scale_mm_per_unit or (config.preview_dxf_scale if config.planning_preview else None),
             "geometry": item.geometry,
             "status": item.status,
             "review_flags": item.review_flags,
-            "review_confirmed": item.review_confirmed or config.planning_preview or accepts_automatic_review(item),
+            "review_confirmed": item.review_confirmed or config.planning_preview or verified_pdf or accepts_automatic_review(
+                item, quantity=quantity, thickness=thickness, material=material,
+            ),
             "extraction_error": item.extraction_error,
-        }
-        for item in drawings if item.id not in excluded_by_id and item.id not in references
-    ]
+        })
     try:
         layouts, excluded, summary = _nest_by_material_group(records, config.model_dump())
         excluded.extend(excluded_by_id.values())
@@ -926,7 +1055,23 @@ def create_nesting(job_id: str, config: NestingConfig, db: Session = Depends(get
     except NestingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     summary["excluded"] = excluded
-    summary["main_part_number"] = main_part_number
+    summary["main_part_number"] = main_part_number or None
+    if required:
+        summary["bom_parts"] = len(required)
+        summary["bom_missing"] = len(missing)
+        summary["ungraded_sheets"] = [layout["sheet_number"] for layout in layouts
+                                      if "Grade unspecified" in layout.get("material", "")]
+        placed = {}
+        for layout in layouts:
+            for part in layout["parts"]:
+                key = matched.get(part["drawing_id"])
+                placed[key] = placed.get(key, 0) + 1
+        summary["bom_shortfalls"] = [
+            {"part": entry["part"], "quantity": entry["quantity"], "placed": placed.get(key, 0),
+             "drawing_id": selected[key][1].id if key in selected else None}
+            for key, entry in sorted(required.items())
+            if key in selected and entry["quantity"] and placed.get(key, 0) < entry["quantity"]
+        ]
     summary["references"] = list(references.values())
     summary["reference_count"] = len(references)
     if config.planning_preview:
