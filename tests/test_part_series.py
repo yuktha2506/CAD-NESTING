@@ -18,6 +18,17 @@ JOB = [
 ]
 
 
+BOM = "Quantity per assembly read from TC080-008-001-REV-2.PDF."
+
+BOM_JOB = [
+    item("asm", "TC080-008-001-REV-2/TC080-008-001-REV-2.PDF", "TC080-008-001", [ASSEMBLY_REFERENCE_FLAG]),
+    item("p1", "TC080-008-001-REV-2/TC080-008-001-001-DXF-REV-2.DXF", "TC080-008-001-001", [BOM]),
+    item("p2", "TC080-008-001-REV-2/TC080-008-001-002-DXF-REV-0.DXF", "TC080-008-001-002", [BOM]),
+    item("odd", "TC080-008-001-REV-2/49-03-100-DXF-REV-0.DXF", "49-03-100", [BOM]),
+    item("stray", "TC080-008-001-REV-2/77-77-700-DXF-REV-0.DXF", "77-77-700"),
+]
+
+
 class PartSeriesTests(unittest.TestCase):
     def test_series_membership_needs_a_separator_after_the_main_number(self):
         self.assertTrue(in_series("TC080-008-001-003", "TC080-008-001"))
@@ -34,11 +45,21 @@ class PartSeriesTests(unittest.TestCase):
         plain = [dict(row, review_flags=[]) for row in JOB if row["id"] != "asm"]
         self.assertEqual(detect_main_part_number(plain), "TC080-008-001")
 
-    def test_only_parts_outside_the_series_are_excluded(self):
+    def test_parts_listed_in_the_main_drawing_are_nested_whatever_their_number(self):
+        main, excluded = series_exclusions(BOM_JOB)
+        self.assertEqual(main, "TC080-008-001")
+        self.assertEqual(set(excluded), {"stray"})
+        self.assertIn("bill of materials", excluded["stray"])
+
+    def test_series_decides_when_no_bill_of_materials_was_read(self):
         main, excluded = series_exclusions(JOB)
         self.assertEqual(main, "TC080-008-001")
         self.assertEqual(set(excluded), {"std", "dotted", "lookalike"})
         self.assertIn("TC080-008-001", excluded["std"])
+
+    def test_an_explicit_main_part_number_selects_its_series(self):
+        main, excluded = series_exclusions(BOM_JOB, "TC080-008-001")
+        self.assertEqual(set(excluded), {"odd", "stray"})
 
     def test_part_number_falls_back_to_the_file_name(self):
         rows = [item("a", "Job/ABC-100-REV-0.pdf"), item("b", "Job/ABC-100-001-DXF-REV-0.dxf"),
@@ -54,10 +75,6 @@ class PartSeriesTests(unittest.TestCase):
     def test_nothing_is_excluded_when_no_series_can_be_found(self):
         rows = [item("a", "x/ONE-REV-0.pdf", "AAA-1"), item("b", "x/two-REV-0.pdf", "BBB-2")]
         self.assertEqual(series_exclusions(rows), (None, {}))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class NestingEndpointTests(unittest.TestCase):
