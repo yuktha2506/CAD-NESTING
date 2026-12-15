@@ -1,12 +1,13 @@
 from io import BytesIO
 
+from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 
 from app.report_geometry import draw_part_label, draw_part_outline, draw_part_thumbnail, draw_stock_outline, parts_on_sheet
 
 
-def _draw_sheet(pdf, layout, summary, total_sheets):
+def _draw_actual_size_sheet(pdf, layout, total_sheets, summary=None):
     length = layout["sheet_length_mm"]
     width = layout["sheet_width_mm"]
     text_size = min(24, max(8, min(length, width) * mm / 170))
@@ -36,15 +37,9 @@ def _draw_sheet(pdf, layout, summary, total_sheets):
     pdf.drawString(text_left, title_y, title)
     pdf.drawRightString(page_width - text_left, title_y, stock_dimensions)
 
-    pdf.setLineWidth(max(.35, text_size / 12))
-    draw_stock_outline(pdf, layout, margin_x, margin_y, mm)
+    _draw_diagram(pdf, layout, margin_x, margin_y, mm, text_size)
     kerf = layout.get("kerf_mm", 0)
     sheet_margin = layout.get("sheet_margin_mm", 0)
-    for item in layout["parts"]:
-        pdf.setStrokeColorRGB(0.04, 0.39, 0.49)
-        pdf.setLineWidth(max(.25, text_size / 16))
-        draw_part_outline(pdf, item, margin_x, margin_y, mm)
-        draw_part_label(pdf, item, margin_x, margin_y, mm, text_size)
 
     placed = layout["placed_count"]
     _draw_parts_table(pdf, layout, parts, text_left, margin_y - row_height / 2,
@@ -59,6 +54,90 @@ def _draw_sheet(pdf, layout, summary, total_sheets):
                    f'Clearance: {layout.get("part_clearance_mm", 0):g} mm  |  Kerf: {kerf:g} mm  |  Margin: {sheet_margin:g} mm')
     pdf.drawString(text_left, footer_y - .8 * text_size + 2, "Scale: 1:1 at actual print size")
     pdf.showPage()
+
+
+def _draw_diagram(pdf, layout, x, y, scale, label_size):
+    pdf.setLineWidth(max(.5, label_size / 12))
+    draw_stock_outline(pdf, layout, x, y, scale)
+    pdf.setStrokeColorRGB(.04, .39, .49)
+    pdf.setLineWidth(max(.45, label_size / 16))
+    for part in layout["parts"]:
+        draw_part_outline(pdf, part, x, y, scale)
+        draw_part_label(pdf, part, x, y, scale, label_size)
+
+
+def _job_totals(summary):
+    """One line with the job-level results: sheets, components, material utilization and wastage."""
+    if not summary or not summary.get("sheet_count"):
+        return ""
+    utilization = summary.get("utilization_percent", 0)
+    wastage = summary.get("scrap_percent", 100 - utilization)
+    return (f'Job totals: {summary["sheet_count"]} sheets  |  {summary["placed_count"]} components  |  '
+            f'{utilization:.2f}% material utilization  |  {wastage:.2f}% wastage')
+
+
+def _draw_report_heading(pdf, layout, total_sheets, left, top, width, continued, totals=""):
+    pdf.setFillColorRGB(.08, .16, .20)
+    pdf.setFont("Helvetica-Bold", 17)
+    heading = "CAD Nesting Report" if not continued else "CAD Nesting Report - Parts continued"
+    pdf.drawString(left, top, heading)
+    material = f'Sheet {layout["sheet_number"]} of {total_sheets}  |  '
+    material += f'{layout["thickness_mm"]:g} mm  |  {layout["material"]}'
+    pdf.setFont("Helvetica", min(10, width / pdf.stringWidth(material, "Helvetica", 1)))
+    pdf.drawString(left, top - 20, material)
+    pdf.setFont("Helvetica", 10)
+    stock = f'{layout["sheet_length_mm"]:g} x {layout["sheet_width_mm"]:g} mm stock'
+    utilization = f'{layout["utilization_percent"]:.2f}% utilized'
+    scrap = layout.get("scrap_percent", 100 - layout["utilization_percent"])
+    details = f'{stock}  |  {layout["placed_count"]} parts  |  {utilization}  |  {scrap:.2f}% scrap'
+    pdf.drawString(left, top - 36, details)
+    if totals:
+        pdf.setFont("Helvetica-Bold", min(9, width / pdf.stringWidth(totals, "Helvetica-Bold", 1)))
+        pdf.drawString(left, top - 49, totals)
+
+
+def _draw_compact_sheet(pdf, layout, total_sheets, summary=None):
+    page_width, page_height = A4
+    left = 15 * mm
+    content_width = page_width - 2 * left
+    heading_top = page_height - left - 12
+    length, width = layout["sheet_length_mm"], layout["sheet_width_mm"]
+    diagram_top = heading_top - 58
+    diagram_height = 72 * mm
+    scale = min((content_width - 12) / length, diagram_height / width)
+    ratio = f"1:{mm / scale:.2f}" if scale <= mm else f"{scale / mm:.2f}:1"
+    diagram_x = (page_width - length * scale) / 2
+    diagram_y = diagram_top - (diagram_height + width * scale) / 2
+    parts = parts_on_sheet(layout)
+    row_height = 25
+    offset = 0
+    while True:
+        pdf.setPageSize(A4)
+        _draw_report_heading(pdf, layout, total_sheets, left, heading_top, content_width, offset > 0,
+                             _job_totals(summary))
+        if offset == 0:
+            _draw_diagram(pdf, layout, diagram_x, diagram_y, scale, 8)
+            note_y = diagram_top - diagram_height - 14
+            pdf.setFillColorRGB(.28, .38, .42)
+            pdf.setFont("Helvetica", 9)
+            pdf.drawCentredString(page_width / 2, note_y, f"Diagram scale {ratio} at actual print size")
+            table_top = note_y - 16
+        else:
+            table_top = heading_top - 56
+        capacity = int((table_top - left - 14) // row_height) - 1
+        _draw_parts_table(pdf, layout, parts[offset:offset + capacity], left, table_top, content_width, row_height, 11)
+        offset += capacity
+        pdf.setFillColorRGB(.28, .38, .42)
+        pdf.setFont("Helvetica", 8)
+        pdf.drawString(left, left - 12, f'Clearance {layout.get("part_clearance_mm", 0):g} mm  |  '
+                       f'Kerf {layout.get("kerf_mm", 0):g} mm  |  Margin {layout.get("sheet_margin_mm", 0):g} mm')
+        pdf.drawString(left, left, f'Sheet {layout["sheet_number"]}  |  '
+                       f'{layout["unused_area_mm2"]:,.2f} mm2 unused')
+        if offset < len(parts):
+            pdf.drawRightString(page_width - left, left, "Parts table continues on next page")
+        pdf.showPage()
+        if offset >= len(parts):
+            break
 
 
 def _draw_parts_table(pdf, layout, parts, left, top, width, row_height, text_size):
@@ -93,7 +172,7 @@ def _draw_parts_table(pdf, layout, parts, left, top, width, row_height, text_siz
                     str(quantity), dimensions), y, "Helvetica")
 
 
-def generate_nesting_pdf(layouts, summary, sheet_number=None):
+def generate_nesting_pdf(layouts, summary, sheet_number=None, *, actual_size=False):
     if not layouts:
         raise ValueError("There are no validated sheets to export.")
     selected = layouts
@@ -103,8 +182,10 @@ def generate_nesting_pdf(layouts, summary, sheet_number=None):
             raise ValueError(f"Sheet {sheet_number} does not exist in this nesting run.")
     buffer = BytesIO()
     pdf = canvas.Canvas(buffer, pageCompression=1)
+    pdf.setTitle("CAD Nesting Report")
+    draw_sheet = _draw_actual_size_sheet if actual_size else _draw_compact_sheet
     for layout in selected:
-        _draw_sheet(pdf, layout, summary, len(layouts))
+        draw_sheet(pdf, layout, len(layouts), summary)
     pdf.save()
     buffer.seek(0)
     return buffer
