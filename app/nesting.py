@@ -11,7 +11,7 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
-from app.config import MAX_NESTING_INSTANCES, NESTING_TIMEOUT_SECONDS
+from app.config import MAX_NESTING_INSTANCES, NESTING_TIMEOUT_SECONDS, TIDY_AREA_TOLERANCE, TIDY_SECONDS
 from app.contours import placed_contour_paths
 from app.nesting_exclusions import blocking_flags
 
@@ -2053,6 +2053,11 @@ def nest_parts(records, config):
     # Small parts go inside the cut-outs of big parts and into enclosed gaps between parts.
     sheets = _fill_hollows(sheets, parts, clearance, cut_length, cut_width,
                            min(deadline, monotonic() + max(hollow_reserve, 8.)))
+    if config.get("tidy_layout", True) and TIDY_SECONDS > 0 and sheets:
+        # Neat, axis-aligned rows and flush edges, as long as the stock used stays within a small tolerance.
+        from app.tidy import improve_sheets
+        sheets = improve_sheets(sheets, parts, clearance, cut_length, cut_width,
+                                monotonic() + TIDY_SECONDS, TIDY_AREA_TOLERANCE)
     instance_counts = [0] * len(parts)
     layouts = []
     total_area = length * width * len(sheets)
@@ -2093,7 +2098,14 @@ def nest_parts(records, config):
                                                               angle, x - left, y - bottom)
             entries.append(entry)
         component_area += sheet_area
+        extent_x = extent_y = 0.0
+        for entry in entries:
+            for polygon in entry["geometry"]:
+                for px, py in polygon["outer"]:
+                    extent_x, extent_y = max(extent_x, px), max(extent_y, py)
         layouts.append({
+            "required_length_mm": min(length, ceil(extent_x + margin)) if entries else 0,
+            "required_width_mm": min(width, ceil(extent_y + margin)) if entries else 0,
             "sheet_number": index + 1,
             "sheet_length_mm": length,
             "sheet_width_mm": width,
