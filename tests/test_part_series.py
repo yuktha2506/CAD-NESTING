@@ -98,3 +98,12 @@ class NestingEndpointTests(unittest.TestCase):
         result = self._run(series_only=False)
         placed = {part["drawing_id"] for layout in result["layouts"] for part in layout["parts"]}
         self.assertEqual(placed, {"in", "out"})
+
+
+class PdfTotalsTests(unittest.TestCase):
+    def test_job_totals_line_reports_the_four_results(self):
+        from app.pdf_export import _job_totals
+        line = _job_totals({"sheet_count": 3, "placed_count": 136, "utilization_percent": 68.88, "scrap_percent": 31.12})
+        for expected in ("3 sheets", "136 components", "68.88% material utilization", "31.12% wastage"):
+            self.assertIn(expected, line)
+        self.assertEqual(_job_totals({}), "")
