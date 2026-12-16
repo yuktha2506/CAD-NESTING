@@ -4,6 +4,8 @@ from random import Random
 from math import atan2, ceil, cos, degrees, hypot, isfinite, prod, radians, sin
 from time import monotonic
 
+import numpy as _np
+import shapely as _shapely
 from shapely import affinity
 from shapely.errors import GEOSException
 from shapely.geometry import Polygon, box
@@ -81,10 +83,53 @@ def free_rotation_angles(shape, user_angles, step_deg=5.0):
     return list(primary), extra
 
 
+# Part-to-part spacing by plate thickness: (maximum thickness in mm, spacing in mm), checked in order.
+# Thicknesses above the last limit keep the clearance entered by the user.
+SPACING_BY_THICKNESS = (
+    (5.999, 8.0),    # under 6 mm
+    (15.0, 10.0),    # 6 mm to 15 mm
+    (25.0, 15.0),    # 16 mm to 25 mm (anything between 15 and 16 mm is treated as 16 mm)
+)
+
+
+def spacing_for_thickness(thickness_mm, default_mm=5):
+    """Nesting spacing required for a plate of this thickness; ``default_mm`` outside the defined ranges."""
+    try:
+        thickness = float(thickness_mm)
+    except (TypeError, ValueError):
+        return default_mm
+    if not isfinite(thickness) or thickness <= 0:
+        return default_mm
+    for limit, spacing in SPACING_BY_THICKNESS:
+        if thickness <= limit + 1e-9:
+            return spacing
+    return default_mm
+
+
+def effective_spacing(config):
+    """Spacing for one nesting group: by thickness when enabled, otherwise the configured clearance."""
+    default = config.get("spacing_mm", 5)
+    if config.get("spacing_by_thickness", False):
+        return spacing_for_thickness(config.get("thickness_mm"), default)
+    return default
+
+
 def manufacturing_offsets(spacing_mm=0, kerf_mm=0, margin_mm=0):
     if any(not isfinite(value) or value < 0 for value in (spacing_mm, kerf_mm, margin_mm)):
         raise NestingError("Clearance, kerf and sheet margin must be non-negative finite values.")
     return spacing_mm + kerf_mm, margin_mm + kerf_mm / 2
+
+
+def refresh_required_size(layout):
+    """Set the required stock size from the parts' current outlines (edge margin included, capped at the sheet)."""
+    points = [point for part in layout["parts"] for polygon in part["geometry"] for point in polygon["outer"]]
+    if not points:
+        layout["required_length_mm"] = layout["required_width_mm"] = 0
+        return layout
+    margin = layout.get("sheet_margin_mm", 0) + layout.get("kerf_mm", 0) / 2 + layout.get("geometry_tolerance_mm", 0)
+    layout["required_length_mm"] = min(layout["sheet_length_mm"], ceil(max(x for x, _ in points) + margin))
+    layout["required_width_mm"] = min(layout["sheet_width_mm"], ceil(max(y for _, y in points) + margin))
+    return layout
 
 
 def _shape_from_record(record):
@@ -108,7 +153,9 @@ def _shape_from_record(record):
 
 
 def _translated(shape, x, y):
-    return affinity.translate(shape, xoff=x, yoff=y)
+    # shapely.transform is about twice as fast as affinity.translate and gives identical coordinates.
+    offset = _np.array((x, y), dtype=float)
+    return _shapely.transform(shape, lambda coords: coords + offset)
 
 
 def _separated(shape, other, clearance, bounds=None, other_bounds=None):
@@ -1013,7 +1060,7 @@ def _off_axis(angle):
     return abs(angle - round(angle / 90) * 90) > 1e-6
 
 
-def _layout_score(sheets, parts, length=None):
+def _layout_score(sheets, parts, length=None, width=None):
     used = 0.0
     strip = 0.0
     aligned = 0
@@ -1033,7 +1080,9 @@ def _layout_score(sheets, parts, length=None):
             tilted += int(_off_axis(angle))
             right, top = max(right, x + bounds[2]), max(top, y + bounds[3])
         used += right * top
-        strip += (length or right) * top
+        # Fill vertically: the stock consumed is the full-width slice up to the right edge of the nest, so the
+        # offcut left on the plate is one wide piece rather than a thin strip above a row layout.
+        strip += (.5 * width * right + .5 * (length or right) * top) if width else (length or right) * top
     # Reward a continuous offcut above the nest while still charging for gaps
     # within its bounding rectangle. Sheet count always takes precedence.
     count = max(1, sum(map(len, sheets)))
@@ -1045,7 +1094,7 @@ def _compact_remnant(placements, parts, clearance, length, width, deadline):
     """Repack a partially emptied sheet to expose a continuous strip of stock."""
     indices = [p[0] for p in placements]
     singles = [(*parts[i][:3], 1, *parts[i][4:]) for i in indices]
-    best = _layout_score([placements], parts, length)
+    best = _layout_score([placements], parts, length, width)
     for strategy in range(6):
         for sweep in (False, True):
             try:
@@ -1055,7 +1104,7 @@ def _compact_remnant(placements, parts, clearance, length, width, deadline):
             if len(candidate) != 1:
                 continue
             restored = [(indices[i], a, x, y) for i, a, x, y in candidate[0]]
-            score = _layout_score([restored], parts, length)
+            score = _layout_score([restored], parts, length, width)
             if score < best:
                 best = score
                 placements = restored
@@ -1202,7 +1251,7 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
     best = None
     try:
         horizontal = _horizontal_layout(parts, clearance, length, width, min(deadline, monotonic() + 2))
-        score = _layout_score(horizontal, parts, length)
+        score = _layout_score(horizontal, parts, length, width)
         best = score, horizontal, parts
         area = sum(part[2].area * part[3] for part in parts)
         # Skip further search only for a nearly solid strip, not just a low sheet count.
@@ -1214,7 +1263,7 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
     if not fallback_parts:
         try:
             baseline = _pack_group(parts, clearance, length, width, deadline)
-            score = _layout_score(baseline, parts, length)
+            score = _layout_score(baseline, parts, length, width)
             if best is None or score < best[0]:
                 best = score, baseline, parts
         except PackingTimeout:
@@ -1225,7 +1274,7 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
         try:
             for vertical in (False, True):
                 for candidate in _repeat_rows(parts, clearance, length, width, row_deadline, vertical):
-                    score = _layout_score(candidate, parts, length)
+                    score = _layout_score(candidate, parts, length, width)
                     if best is None or score < best[0]:
                         best = score, candidate, parts
         except PackingTimeout:
@@ -1246,7 +1295,7 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
                                         trial // 2, sweep)
         except PackingTimeout:
             break
-        score = _layout_score(candidate, aligned, length)
+        score = _layout_score(candidate, aligned, length, width)
         if best is None or score < best[0]:
             best = score, candidate, aligned
     # Try several orders with straight outlines first. Otherwise a slightly lower
@@ -1269,7 +1318,7 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
                 for mode, turn in ((0, False), (0, True), (1, False)):
                     candidate = _raster_layout(straight, order, clearance, length, width, straight_deadline,
                                                mode, prefer_half_turn=turn)
-                    score = _layout_score(candidate, parts, length)
+                    score = _layout_score(candidate, parts, length, width)
                     if best is None or score < best[0]:
                         best = score, candidate, parts
         except (PackingTimeout, ImportError):
@@ -1284,7 +1333,7 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
                     tries >= 2 and best and best[0][0] <= lower_bound):
                 break
             candidate = _raster_layout(parts, order, clearance, length, width, raster_deadline, mode=tries % 2)
-            score = _layout_score(candidate, parts, length)
+            score = _layout_score(candidate, parts, length, width)
             if best is None or score < best[0]:
                 best, stale = (score, candidate, parts), 0
             else:
@@ -1300,13 +1349,13 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
             if best is None and candidate_parts is parts:
                 raise
             continue
-        score = _layout_score(candidate, candidate_parts, length)
+        score = _layout_score(candidate, candidate_parts, length, width)
         if best is None or score < best[0]:
             best = score, candidate, candidate_parts
     if gap_budget > 0:
         compact = _fill_contour_gaps(best[1], parts, clearance, length, width,
                                      min(deadline + gap_budget, monotonic() + gap_budget))
-        if _layout_score(compact, parts, length) < best[0]:
+        if _layout_score(compact, parts, length, width) < best[0]:
             return compact, parts
     return best[1], best[2]
 
@@ -1317,7 +1366,7 @@ def _search_layouts(parts, fallback_parts, clearance, length, width, deadline):
 # between parts. Every candidate is re-checked against the exact outlines, so nothing here can introduce an
 # overlap, a clearance violation or a part outside the sheet.
 # --------------------------------------------------------------------------------------------------------------
-SQUEEZE_SECONDS = 20
+SQUEEZE_SECONDS = 10
 SQUEEZE_SHARE = .2
 SQUEEZE_MIN_PARTS = 8          # small sets keep the engine's established row layout
 SQUEEZE_MIN_SAVING = .75      # keep the squeeze only if it cuts the length used by at least 25%
@@ -1343,6 +1392,37 @@ def _sheet_is_valid(placements, parts, clearance, length, width):
             return False
         sheet.add((i, angle, x, y), shape, [])
     return True
+
+
+STRAIGHT_REPACK_SECONDS = 12   # time for repacking all sheets into straight columns
+STRAIGHT_MIN_PARTS = 3
+
+
+def _repack_straight(sheets, parts, clearance, length, width, deadline):
+    """Replace a sheet by a straight-column repack of the same parts when that is a smaller, valid block."""
+    from app.maxrects import MIN_GAIN, repack
+
+    result = [list(sheet) for sheet in sheets]
+    pending = [k for k, sheet in enumerate(result) if len(sheet) >= STRAIGHT_MIN_PARTS]
+    for number, k in enumerate(pending):
+        budget = (deadline - monotonic()) / (len(pending) - number)
+        if budget < .2:
+            break
+        right, top = _extent(result[k], parts)
+        best_area = right * top
+        until = monotonic() + budget
+        try:
+            candidates = sorted(repack(result[k], parts, clearance, length, width, until, _off_axis),
+                                key=lambda c: (c[0] * c[1], c[0]))
+            for c_right, c_top, candidate in candidates[:6]:
+                if c_right * c_top >= best_area * (1 - MIN_GAIN):
+                    break
+                if _sheet_is_valid(candidate, parts, clearance, length, width):
+                    result[k] = candidate
+                    break
+        except Exception:  # noqa: BLE001 - an optional improvement must never lose a layout
+            continue
+    return result
 
 
 def _is_loose(placements, parts, sheet_area):
@@ -1433,7 +1513,7 @@ def _squeeze_sheet(placements, parts, clearance, length, width, deadline):
                 break
             size = list(container)
             size[axis] = probe = max(probe, lo)
-            until = min(deadline, monotonic() + max(.5, (deadline - monotonic()) / 2.5))
+            until = min(deadline, monotonic() + min(5., max(.5, (deadline - monotonic()) / 2.5)))
             found = None
             for sheets in _single_sheet_layouts(singles, clearance, size[0], size[1], until):
                 if len(sheets) != 1:
@@ -1907,7 +1987,7 @@ def nest_parts(records, config):
     length = float(config["sheet_length_mm"])
     width = float(config["sheet_width_mm"])
     deadline = config.get("_deadline", monotonic() + NESTING_TIMEOUT_SECONDS)
-    clearance, margin = manufacturing_offsets(config.get("spacing_mm", 5), config.get("kerf_mm", 0),
+    clearance, margin = manufacturing_offsets(effective_spacing(config), config.get("kerf_mm", 0),
                                                config.get("sheet_margin_mm", 0))
     rotations = normalize_rotations(config.get("rotations", [0, 90, 180, 270]))
     if not isfinite(length) or not isfinite(width) or length <= 0 or width <= 0:
@@ -2052,12 +2132,14 @@ def nest_parts(records, config):
                                  min(deadline - hollow_reserve, monotonic() + reserve), sizes)
     # Small parts go inside the cut-outs of big parts and into enclosed gaps between parts.
     sheets = _fill_hollows(sheets, parts, clearance, cut_length, cut_width,
-                           min(deadline, monotonic() + max(hollow_reserve, 8.)))
-    if config.get("tidy_layout", True) and TIDY_SECONDS > 0 and sheets:
+                           min(deadline, monotonic() + max(hollow_reserve, 4.)))
+    if config.get("tidy_layout", True) and config.get('_tidy_seconds', TIDY_SECONDS) > 0 and sheets:
         # Neat, axis-aligned rows and flush edges, as long as the stock used stays within a small tolerance.
         from app.tidy import improve_sheets
         sheets = improve_sheets(sheets, parts, clearance, cut_length, cut_width,
-                                monotonic() + TIDY_SECONDS, TIDY_AREA_TOLERANCE)
+                                monotonic() + config.get('_tidy_seconds', TIDY_SECONDS), TIDY_AREA_TOLERANCE)
+    sheets = _repack_straight(sheets, parts, clearance, cut_length, cut_width,
+                              min(deadline + 10, monotonic() + STRAIGHT_REPACK_SECONDS))
     instance_counts = [0] * len(parts)
     layouts = []
     total_area = length * width * len(sheets)
@@ -2087,6 +2169,10 @@ def nest_parts(records, config):
                 "area_mm2": base_shape.area,
                 "original_length_mm": record.get("length_mm") or raw_right - raw_left,
                 "original_width_mm": record.get("width_mm") or raw_top - raw_bottom,
+                "size_length_mm": raw_right - raw_left,
+                "size_width_mm": raw_top - raw_bottom,
+                "cut_length_mm": base_shape.length,
+                "material": spelling,
                 "rotation": angle,
                 "x_mm": x,
                 "y_mm": y,
@@ -2114,7 +2200,7 @@ def nest_parts(records, config):
             "geometry_tolerance_mm": geometry_tolerance,
             "sheet_margin_mm": config.get("sheet_margin_mm", 0),
             "kerf_mm": config.get("kerf_mm", 0),
-            "part_clearance_mm": config.get("spacing_mm", 5),
+            "part_clearance_mm": effective_spacing(config),
             "placed_count": len(entries),
             "utilization_percent": round(sheet_area / (length * width) * 100, 2),
             "scrap_percent": round((1 - sheet_area / (length * width)) * 100, 2),
@@ -2158,19 +2244,41 @@ def _layout_extent(parts):
     return max(x for x, _ in points), max(y for _, y in points)
 
 
-def _square_containers(right, top, area, length, width):
-    """Near-square rectangles that are smaller than the current ``right`` x ``top`` block."""
+SQUARE_FAR_ASPECT = 1.35          # a block longer than this (length / width) is "far from square"
+SQUARE_START_DENSITIES = (.58, .64, .70)   # first square containers tried for a far-from-square block, loosest first
+
+
+def _square_containers(right, top, area, length, width, best_cost=None):
+    """Near-square rectangles worth trying instead of the current ``right`` x ``top`` block.
+
+    A long thin block may be squarer at a slightly larger area, so for such a block the search first tries
+    squares sized from the parts' own area (cheaper by the block cost), then tightens from the first success.
+    """
     seen = set()
+
+    def container(target, ratio):
+        w = min(length, (target * ratio) ** .5)
+        h = target / w
+        if h > width:
+            h = width
+            w = min(length, target / h)
+        return w, h
+
+    if best_cost is not None and max(right / top, top / right) > SQUARE_FAR_ASPECT:
+        for density in SQUARE_START_DENSITIES:
+            for ratio in SQUARE_RATIOS:
+                w, h = container(area / density, ratio)
+                key = (round(w), round(h))
+                if (key in seen or w * h < area * 1.02 or _block_cost(w, h) >= best_cost * (1 - SQUARE_MIN_GAIN)):
+                    continue
+                seen.add(key)
+                yield w, h
     for shrink in SQUARE_SHRINK:
         target = right * top * shrink
         if target < area * 1.04:
             continue
         for ratio in SQUARE_RATIOS:
-            w = min(length, (target * ratio) ** .5)
-            h = target / w
-            if h > width:
-                h = width
-                w = min(length, target / h)
+            w, h = container(target, ratio)
             key = (round(w), round(h))
             if key in seen or w * h < area * 1.02 or (w >= right - 1 and h >= top - 1):
                 continue
@@ -2193,7 +2301,7 @@ def _refine_sheet(layout, records, config, until):
     sub_records = [{**records[drawing_id], "quantity": count} for drawing_id, count in counts.items()]
     best, best_cost = layout, _block_cost(right, top)
     for _ in range(SQUARE_ROUNDS):
-        containers = list(_square_containers(right, top, area, length, width))
+        containers = list(_square_containers(right, top, area, length, width, best_cost))
         improved = False
         for number, (w, h) in enumerate(containers):
             now = monotonic()
@@ -2201,7 +2309,7 @@ def _refine_sheet(layout, records, config, until):
                 return best
             try:
                 found, excluded, _ = nest_parts(sub_records, {
-                    **config, "sheet_length_mm": w, "sheet_width_mm": h, "compact_blocks": False,
+                    **config, "sheet_length_mm": w, "sheet_width_mm": h, "compact_blocks": False, "_tidy_seconds": min(TIDY_SECONDS, 8),
                     "_deadline": now + min(until - now, max(SQUARE_MIN_ATTEMPT, (until - now) / max(1, len(containers) - number))),
                 })
             except (NestingError, GEOSException):
@@ -2212,7 +2320,7 @@ def _refine_sheet(layout, records, config, until):
             cost = _block_cost(new_right, new_top)
             if cost >= best_cost * (1 - SQUARE_MIN_GAIN):
                 continue
-            candidate = {**layout, "parts": found[0]["parts"]}
+            candidate = refresh_required_size({**layout, "parts": found[0]["parts"]})
             # Keep each part's original instance id and demand so saved edits and reports stay consistent.
             ids, quantities = {}, {}
             for item in sorted(parts, key=lambda p: (p["drawing_id"], int(str(p["instance_id"]).rsplit(":", 1)[-1]))):
@@ -2222,7 +2330,7 @@ def _refine_sheet(layout, records, config, until):
                                    "quantity": quantities[item["drawing_id"]]} for item in found[0]["parts"]]
             try:
                 validate_layout([candidate], config.get("spacing_mm", 5), config.get("kerf_mm", 0),
-                                config.get("sheet_margin_mm", 0))
+                                config.get("sheet_margin_mm", 0), config.get("spacing_by_thickness", False))
             except NestingError:
                 continue
             best, best_cost, right, top = candidate, cost, new_right, new_top
@@ -2263,9 +2371,10 @@ def refine_square_blocks(result, records, config, seconds):
     return refined, excluded, summary
 
 
-def validate_layout(layouts, spacing_mm=0, kerf_mm=0, sheet_margin_mm=0):
-    clearance, margin = manufacturing_offsets(spacing_mm, kerf_mm, sheet_margin_mm)
+def validate_layout(layouts, spacing_mm=0, kerf_mm=0, sheet_margin_mm=0, spacing_by_thickness=False):
     for layout in layouts:
+        spacing = spacing_for_thickness(layout.get("thickness_mm"), spacing_mm) if spacing_by_thickness else spacing_mm
+        clearance, margin = manufacturing_offsets(spacing, kerf_mm, sheet_margin_mm)
         tolerance = layout.get("geometry_tolerance_mm", 0)
         minimum_gap = clearance + 2 * tolerance
         edge_offset = margin + tolerance
