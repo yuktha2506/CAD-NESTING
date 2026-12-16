@@ -5,13 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#142d39">
   <title>CAD Nesting Studio</title>
+  <script>
+    (function () {
+      var theme = null;
+      try { theme = localStorage.getItem("theme"); } catch (e) {}
+      if (theme !== "light" && theme !== "dark") {
+        theme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
     <main class="main-content">
       <header class="topbar">
         <h1>CAD Nesting Studio</h1>
-        <label id="job-history" class="job-history hidden">Saved jobs <select id="job-select" class="job-select"></select></label>
+        <div class="topbar-actions">
+          <label id="job-history" class="job-history hidden">Saved jobs <select id="job-select" class="job-select"></select></label>
+          <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to dark theme" title="Switch theme"><span id="theme-icon" aria-hidden="true">&#9790;</span><span id="theme-label">Dark</span></button>
+        </div>
       </header>
 
       <section class="upload-panel panel" id="workspace">
@@ -108,21 +121,22 @@
               </select>
             </label>
             <label id="custom-width" class="hidden">Custom width (mm)<input name="custom_width_mm" type="number" min="1" max="100000" step="any" required disabled></label>
-            <label>Part clearance (mm)<input name="spacing_mm" type="number" min="0" max="1000" step="any" value="5" required></label>
+            <label title="Part spacing is set automatically by thickness: under 6 mm = 8 mm, 6-15 mm = 10 mm, 16-25 mm = 15 mm. This value applies only to plates thicker than 25 mm.">Part clearance, plates over 25 mm (mm)<input name="spacing_mm" type="number" min="0" max="1000" step="any" value="5" required></label>
             <label>Cutting kerf (mm)<input name="kerf_mm" type="number" min="0" max="100" step="any" value="0" required></label>
-            <label>Sheet edge margin (mm)<input name="sheet_margin_mm" type="number" min="0" max="10000" step="any" value="0" required></label>
+            <label>Sheet edge margin (mm)<input name="sheet_margin_mm" type="number" min="0" max="10000" step="any" value="10" required></label>
           </div>
           <details class="nest-options">
             <summary>Material and rotation options</summary>
             <label class="group-option"><input id="all-groups" name="all_groups" type="checkbox" checked> Include all materials and thicknesses</label>
-            <label class="group-option"><input id="series-only" name="series_only" type="checkbox" checked> Nest only parts in the main part number's series</label>
-            <label class="extra-option">Main part number (leave blank to detect automatically)<input id="main-part-number" name="main_part_number" type="text" maxlength="255" placeholder="e.g. TC080-008-001"></label>
+            <label class="group-option"><input id="series-only" name="series_only" type="checkbox" checked> Nest only parts listed in the main drawings and their subassemblies</label>
+            <label class="extra-option">Main part number (leave blank for all detected assemblies)<input id="main-part-number" name="main_part_number" type="text" maxlength="255" placeholder="e.g. TC080-008-001"></label>
             <div id="manual-group" class="config-grid hidden">
               <label>Material<input name="material" type="text" required disabled></label>
               <label>Thickness (mm)<input name="thickness_mm" type="number" min="0.000001" max="1000" step="any" required disabled></label>
             </div>
             <fieldset><legend>Allowed rotations</legend>
               <label class="check-label"><input type="checkbox" name="free_rotation" checked> Rotate parts freely through 360° to save sheet space</label>
+              <label class="check-label"><input type="checkbox" name="compact_blocks" checked> Pack parts into compact, near-square blocks</label>
               <label class="extra-option">Free-rotation sweep step (°)<input name="rotation_step_deg" type="number" min="1" max="90" step="any" value="5"></label>
               <label class="check-label"><input type="checkbox" name="rotation" value="0" checked>0°</label>
               <label class="check-label"><input type="checkbox" name="rotation" value="90" checked>90°</label>
@@ -184,6 +198,7 @@
                 <div><span>Scrap rate</span><strong id="summary-scrap">0%</strong></div>
               </div>
             </details>
+            <p id="bom-coverage" class="hidden"></p>
             <div class="excluded-list hidden" id="excluded-list"></div>
             <details class="nest-options result-totals hidden" id="references"></details>
             <p class="drag-help">Drag a part to adjust its position. Layout validation prevents overlap and preserves required spacing.</p>
@@ -193,7 +208,7 @@
           <h3 id="nested-parts-title">Parts on this sheet</h3>
           <div class="table-scroll">
             <table>
-              <thead><tr><th scope="col">Drawing view</th><th scope="col">Part number</th><th scope="col">Thickness (mm)</th><th scope="col">Quantity on sheet</th></tr></thead>
+              <thead><tr><th scope="col">Drawing view</th><th scope="col">Part number</th><th scope="col">Thickness (mm)</th><th scope="col">Size L × B (mm)</th><th scope="col">Quantity on sheet</th><th scope="col">Weight per part (kg)</th><th scope="col">Cutting length (m)</th></tr></thead>
               <tbody id="nested-part-rows"></tbody>
             </table>
           </div>
@@ -212,6 +227,6 @@
         <div class="sheet-downloads" id="sheet-downloads"></div>
       </section>
     </main>
-  <script src="/static/app.js?v=width-validation-2" defer></script>
+  <script src="/static/app.js?v=theme-2" defer></script>
 </body>
 </html>
