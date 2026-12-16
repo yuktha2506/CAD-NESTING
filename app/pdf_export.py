@@ -1,8 +1,10 @@
 from io import BytesIO
+
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 
+from app.part_metrics import cut_text, part_metrics, size_text, weight_text
 from app.report_geometry import draw_part_label, draw_part_outline, draw_part_thumbnail, draw_stock_outline, parts_on_sheet
 
 
@@ -42,7 +44,7 @@ def _draw_actual_size_sheet(pdf, layout, total_sheets, summary=None):
 
     placed = layout["placed_count"]
     _draw_parts_table(pdf, layout, parts, text_left, margin_y - row_height / 2,
-                      min(page_width - 2 * text_left, text_size * 60), row_height, text_size)
+                      min(page_width - 2 * text_left, text_size * 80), row_height, text_size)
     footer_y = stock_footer - 3.3 * text_size
     pdf.setFont("Helvetica", text_size)
     scrap = layout.get("scrap_percent", 100 - layout["utilization_percent"])
@@ -130,6 +132,8 @@ def _draw_compact_sheet(pdf, layout, total_sheets, summary=None):
         pdf.setFont("Helvetica", 8)
         pdf.drawString(left, left - 12, f'Clearance {layout.get("part_clearance_mm", 0):g} mm  |  '
                        f'Kerf {layout.get("kerf_mm", 0):g} mm  |  Margin {layout.get("sheet_margin_mm", 0):g} mm')
+        pdf.drawString(left, left - 24, "Weight is per part (net plate area x thickness x density). "
+                       "Cutting length is the full perimeter, including holes.")
         pdf.drawString(left, left, f'Sheet {layout["sheet_number"]}  |  '
                        f'{layout["unused_area_mm2"]:,.2f} mm2 unused')
         if offset < len(parts):
@@ -140,23 +144,33 @@ def _draw_compact_sheet(pdf, layout, total_sheets, summary=None):
 
 
 def _draw_parts_table(pdf, layout, parts, left, top, width, row_height, text_size):
-    widths = [width * fraction for fraction in (.18, .30, .17, .12, .23)]
-    labels = ("Drawing view", "Part number", "Thickness (mm)", "Quantity", "Original size")
+    widths = [width * fraction for fraction in (.11, .19, .12, .19, .09, .11, .19)]
+    labels = ("Drawing view", "Part number", "Thickness (mm)", "Size L x B", "Quantity", "Weight (kg)",
+              "Cutting length (m)")
     padding = text_size * .4
     pdf.setFillColorRGB(.90, .94, .95)
     pdf.rect(left, top - row_height, width, row_height, stroke=0, fill=1)
 
-    def draw_cells(values, y, font):
+    header_size = min(text_size, *((column - 2 * padding) / pdf.stringWidth(label, "Helvetica-Bold", 1)
+                                   for label, column in zip(labels, widths)))
+
+    def draw_cells(values, y, font, fixed_size=None):
         x = left
+        column_number = 0
         pdf.setFillColorRGB(.08, .16, .20)
         for value, column in zip(values, widths):
             if value:
-                font_size = min(text_size, (column - 2 * padding) / pdf.stringWidth(value, font, 1))
+                font_size = fixed_size or min(text_size, (column - 2 * padding) / pdf.stringWidth(value, font, 1))
                 pdf.setFont(font, font_size)
-                pdf.drawString(x + padding, y + (row_height - font_size) / 2, value)
+                baseline = y + (row_height - font_size) / 2
+                if column_number >= 2:  # thickness onward are centred in their columns
+                    pdf.drawCentredString(x + column / 2, baseline, value)
+                else:
+                    pdf.drawString(x + padding, baseline, value)
             x += column
+            column_number += 1
 
-    draw_cells(labels, top - row_height, "Helvetica-Bold")
+    draw_cells(labels, top - row_height, "Helvetica-Bold", header_size)
     for index, (part, quantity) in enumerate(parts):
         y = top - (index + 2) * row_height
         pdf.setLineWidth(max(.25, text_size / 28))
@@ -165,10 +179,9 @@ def _draw_parts_table(pdf, layout, parts, left, top, width, row_height, text_siz
         pdf.setStrokeColorRGB(.04, .39, .49)
         draw_part_thumbnail(pdf, part, left + padding, y + padding,
                             widths[0] - 2 * padding, row_height - 2 * padding)
-        part_length, part_width = part.get("original_length_mm"), part.get("original_width_mm")
-        dimensions = f"{part_length:.2f} x {part_width:.2f} mm" if part_length and part_width else ""
+        metrics = part_metrics(part, layout["thickness_mm"], layout["material"])
         draw_cells(("", part["part_number"] or part["component_name"] or "Part", f'{layout["thickness_mm"]:g}',
-                    str(quantity), dimensions), y, "Helvetica")
+                    (size_text(metrics) + " mm") if metrics else "", str(quantity), weight_text(metrics), cut_text(metrics)), y, "Helvetica")
 
 
 def generate_nesting_pdf(layouts, summary, sheet_number=None, *, actual_size=False):
