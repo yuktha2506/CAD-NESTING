@@ -375,6 +375,7 @@ async function runNesting(event) {
     material: form.get("material") ? String(form.get("material")).trim() : null,
     thickness_mm: form.get("thickness_mm") ? Number(form.get("thickness_mm")) : null,
     spacing_mm: Number(form.get("spacing_mm")),
+    spacing_by_thickness: true,
     kerf_mm: Number(form.get("kerf_mm")),
     sheet_margin_mm: Number(form.get("sheet_margin_mm")),
     rotations,
@@ -483,7 +484,11 @@ function renderNestedParts(layout) {
     const view = width > 0 && height > 0
       ? `<svg class="nested-part-view" viewBox="${left - pad} ${-top - pad} ${width + 2 * pad} ${height + 2 * pad}" role="img" aria-label="Outline of ${label}"><path class="part-shape" d="${svgPath(part.geometry, 0, part.contour_paths)}" fill-rule="evenodd"></path></svg>`
       : "—";
-    return `<tr><td>${view}</td><th scope="row">${label}</th><td>${escapeHtml(layout.thickness_mm)}</td><td>${quantity}</td></tr>`;
+    const m = part.metrics;
+    const size = m ? `${m.length_mm.toFixed(2)} × ${m.breadth_mm.toFixed(2)}` : "—";
+    const weight = m ? m.weight_kg.toFixed(3) : "—";
+    const cut = m ? (m.cut_length_mm / 1000).toFixed(3) : "—";
+    return `<tr><td>${view}</td><th scope="row">${label}</th><td>${escapeHtml(layout.thickness_mm)}</td><td>${size}</td><td>${quantity}</td><td>${weight}</td><td>${cut}</td></tr>`;
   }).join("");
 }
 
@@ -498,7 +503,16 @@ function renderSheet(resetView = true) {
   const margin = (layout.sheet_margin_mm || 0) + (layout.kerf_mm || 0) / 2;
   const boundary = margin > 0
     ? `<rect class="cutting-boundary" x="${margin}" y="${margin}" width="${length - 2 * margin}" height="${width - 2 * margin}"></rect>` : "";
-  const reqL = layout.required_length_mm, reqW = layout.required_width_mm;
+  // Derived from the parts' current outlines, so the box always covers every part (also after drags).
+  let reqL = 0, reqW = 0;
+  for (const part of layout.parts) {
+    const [, , maxX, maxY] = partBounds(part.geometry);
+    reqL = Math.max(reqL, maxX);
+    reqW = Math.max(reqW, maxY);
+  }
+  const reqMargin = margin + (layout.geometry_tolerance_mm || 0);
+  reqL = reqL ? Math.min(length, Math.ceil(reqL + reqMargin)) : 0;
+  reqW = reqW ? Math.min(width, Math.ceil(reqW + reqMargin)) : 0;
   const required = reqL && reqW && (reqL < length - 1 || reqW < width - 1)
     ? `<rect class="req-box" x="0" y="${width - reqW}" width="${reqL}" height="${reqW}"></rect>`
       + `<text class="req-label" x="${reqL}" y="${width - reqW - 6}">REQ ${reqW} W × ${reqL} L</text>` : "";
@@ -807,3 +821,25 @@ $("#drop-area").addEventListener("drop", (event) => {
 refreshJobs().then((jobs) => {
   if (jobs.length) openJob(jobs[0].id);
 });
+
+
+// Light / dark theme. The choice is remembered in this browser; without one the system setting is used.
+(function () {
+  const root = document.documentElement;
+  const button = document.getElementById("theme-toggle");
+  function apply(theme) {
+    root.setAttribute("data-theme", theme);
+    const dark = theme === "dark";
+    document.getElementById("theme-icon").textContent = dark ? "\u2600" : "\u263E";
+    document.getElementById("theme-label").textContent = dark ? "Light" : "Dark";
+    button.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", dark ? "#0e171c" : "#142d39");
+  }
+  apply(root.getAttribute("data-theme") === "dark" ? "dark" : "light");
+  button.addEventListener("click", () => {
+    const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    apply(next);
+    try { localStorage.setItem("theme", next); } catch (e) { /* storage unavailable */ }
+  });
+})();
