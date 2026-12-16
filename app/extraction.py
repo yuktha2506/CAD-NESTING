@@ -9,7 +9,7 @@ import ezdxf
 import pymupdf as fitz
 from shapely import union_all
 from shapely.geometry import LineString, Polygon
-from shapely.ops import polygonize_full, unary_union
+from shapely.ops import linemerge, polygonize_full, unary_union
 from shapely.strtree import STRtree
 
 from app.boss_detection import page_has_raised_boss
@@ -246,6 +246,42 @@ def unreadable_result(source_name, error):
     return metadata
 
 
+def _recover_open_shell(segments, faces):
+    """Recover a review candidate when only the internal holes closed in a large DXF."""
+    _, bridges, loose, invalid = polygonize_full(union_all(segments, grid_size=.0001))
+    if not bridges.is_empty or not invalid.is_empty or loose.length < 1000:
+        return None
+    chains = linemerge(loose)
+    chains = list(getattr(chains, "geoms", [chains]))
+    # Some exports overshoot a junction by a fraction of a millimetre.
+    long_edges = [line for line in chains if line.length > .3]
+    if not long_edges or len(chains) - len(long_edges) > 1:
+        return None
+    shell = linemerge(long_edges)
+    if shell.geom_type != "LineString" or not shell.is_simple:
+        return None
+    gap = math.dist(shell.coords[0], shell.coords[-1])
+    if not 0 < gap <= .2:
+        return None
+    outline = Polygon(shell.coords)
+    if not outline.is_valid or not all(outline.contains(face) and not face.interiors for face in faces):
+        return None
+    candidate = Polygon(outline.exterior, [face.exterior for face in faces])
+    return (candidate, gap) if candidate.is_valid else None
+
+
+def _merge_shared_face(faces):
+    """Remove an internal seam around a tiny tab, retaining its entire outer perimeter."""
+    if len(faces) == 2:
+        main, tab = sorted(faces, key=lambda shape: -shape.area)
+        if (tab.area < main.area * .001 and not tab.interiors and main.touches(tab)
+                and main.intersection(tab).length >= tab.length / 2 - 1e-9):
+            merged = main.union(tab)
+            if merged.geom_type == "Polygon" and merged.is_valid and len(merged.interiors) == len(main.interiors):
+                return [merged]
+    return faces
+
+
 def _extract_dxf(path, source_name):
     document = _read_dxf(path)
     modelspace = document.modelspace()
@@ -337,7 +373,18 @@ def _extract_dxf(path, source_name):
     if repaired:
         flags.append("Tiny endpoint gaps were joined to recover the DXF outline; verify it against the original.")
     if incomplete:
-        flags.append("Open or invalid boundary entities were detected; review the outline.")
+        candidate = _recover_open_shell(segments, polygon_list) if polygon_list and unit_code in (0, 4) else None
+        if candidate:
+            outline, gap = candidate
+            polygon_list = [outline]
+            flags.append(f"Open outer boundary bridged by {gap:.3f} drawing units. Verify the recovered outline before cutting.")
+        else:
+            flags.append("Open or invalid boundary entities were detected; review the outline.")
+    else:
+        merged = _merge_shared_face(polygon_list)
+        if merged is not polygon_list:
+            flags.append("Info: Joined a small adjoining face along its shared internal seam.")
+            polygon_list = merged
     if not polygon_list:
         flags.append("No usable closed component outline was found. A closed profile is needed for nesting.")
     if len(polygon_list) > 1:
@@ -434,7 +481,8 @@ def _extract_pdf_document(document, source_name):
     title_grade = None
     scale_source = "the title block"
     for page in document:
-        text_parts.append(page.get_text("text"))
+        textpage = page.get_textpage()   # parse the page text once and reuse it below
+        text_parts.append(page.get_text("text", textpage=textpage))
         drawings = page.get_drawings()
         edge_count = sum(16 if item[0] == "c" else 4 if item[0] in {"re", "qu"} else 1
                          for drawing in drawings for item in drawing["items"])
@@ -462,7 +510,7 @@ def _extract_pdf_document(document, source_name):
                 logger.warning("Raised-boss check skipped for %s", source_name, exc_info=True)
         if title_scale is None or title_grade is None:
             try:
-                words = page.get_text("words")
+                words = page.get_text("words", textpage=textpage)
                 if title_grade is None:
                     title_grade = title_material(words, page.rect.height)
                 found = scale_from_title_block(words, page.rect.width, page.rect.height) if title_scale is None else None
