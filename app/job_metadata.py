@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import re
 import zipfile
 from time import monotonic
@@ -7,9 +8,12 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 import pymupdf
+from shapely.geometry import LineString, Polygon
+from shapely.errors import GEOSException
 
 from app.db import SessionLocal
-from app.extraction import ASSUMED_DXF_SCALE_FLAG
+from app.extraction import ASSUMED_DXF_SCALE_FLAG, _drawing_segments, _polygonize_segments
+from app.title_block import POINT_MM
 from app.dxf_reference import reference_material, reference_page_data, scale_from_reference_page
 from app.models import Drawing, Job, NestingRun
 from app.nesting_exclusions import MANUAL_REASON, blocking_flags, drawing_exclusion, non_sheet_reason
@@ -179,34 +183,59 @@ def _pdf_metadata(archive, entry, filenames=None):
     return bom, thickness if not bom else set(), excluded_parts, title_exclusion
 
 
+def _metadata_task(archive_path, index, filenames):
+    """Read one PDF's metadata; runs in a worker process so every core scans the archive in parallel."""
+    with zipfile.ZipFile(archive_path) as archive:
+        entry = archive.infolist()[index]
+        try:
+            return index, _pdf_metadata(archive, entry, filenames), None
+        except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+            return index, None, str(exc)
+
+
+def _scan_pdfs(archive_path, indices, filenames):
+    """Metadata for each PDF index, in order. Uses worker processes for larger archives."""
+    import os
+    workers = min(os.cpu_count() or 1, 6, len(indices))
+    if workers > 2 and len(indices) >= 40:   # process start-up (~2 s each) only pays off on big archives
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+            from multiprocessing import get_context
+            with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+                return list(pool.map(_metadata_task, [archive_path] * len(indices), indices,
+                                     [filenames] * len(indices), chunksize=4))
+        except Exception:  # noqa: BLE001 - fall back to a single process
+            logger.warning("Parallel metadata scan unavailable; scanning one drawing at a time.", exc_info=True)
+    return [_metadata_task(archive_path, index, filenames) for index in indices]
+
+
 def _collect_metadata(archive_path):
     parts = defaultdict(list)
     stock = defaultdict(list)
     exclusions = defaultdict(list)
     assembly_pdfs = set()
     with zipfile.ZipFile(archive_path) as archive:
-        filenames = {profile_key(entry.filename)[0] for entry in archive.infolist()
+        infos = archive.infolist()
+        filenames = {profile_key(entry.filename)[0] for entry in infos
                      if entry.filename.lower().endswith((".pdf", ".dxf"))}
-        for entry in archive.infolist():
-            if not entry.filename.lower().endswith(".pdf"):
-                continue
-            name = entry.filename.replace("\\", "/")
-            try:
-                bom, sizes, excluded_parts, title_exclusion = _pdf_metadata(archive, entry, filenames)
-            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
-                logger.warning("Could not read drawing metadata from %s: %s", name, exc)
-                continue
-            for part, revision, quantity, thickness in bom:
-                parts[part].append((name, revision, quantity, thickness))
-            if bom:
-                assembly_pdfs.add(name.casefold())
-            if len(sizes) == 1:
-                stock[drawing_identity(name)].append((name, next(iter(sizes))))
-            for part, revision, description, reason in excluded_parts:
-                exclusions[part].append((revision, name, description, reason))
-            if title_exclusion:
-                part, revision = drawing_identity(name)
-                exclusions[part].append((revision, name, *title_exclusion))
+        indices = [i for i, entry in enumerate(infos) if entry.filename.lower().endswith(".pdf")]
+    for index, result, error in _scan_pdfs(archive_path, indices, filenames):
+        name = infos[index].filename.replace("\\", "/")
+        if error is not None:
+            logger.warning("Could not read drawing metadata from %s: %s", name, error)
+            continue
+        bom, sizes, excluded_parts, title_exclusion = result
+        for part, revision, quantity, thickness in bom:
+            parts[part].append((name, revision, quantity, thickness))
+        if bom:
+            assembly_pdfs.add(name.casefold())
+        if len(sizes) == 1:
+            stock[drawing_identity(name)].append((name, next(iter(sizes))))
+        for part, revision, description, reason in excluded_parts:
+            exclusions[part].append((revision, name, description, reason))
+        if title_exclusion:
+            part, revision = drawing_identity(name)
+            exclusions[part].append((revision, name, *title_exclusion))
     return parts, stock, exclusions, assembly_pdfs
 
 
@@ -354,8 +383,98 @@ def refresh_job_metadata(job_id, recheck_before=None, exclusions_only=False):
                 {"status": "stale"}, synchronize_session=False,
             )
     if not exclusions_only:
+        counts.update(refresh_pdf_profiles(job_id))
         counts.update(refresh_dxf_references(job_id))
     return dict(counts)
+
+
+def _verified_profile_page(document, geometry):
+    """Check a separate full-size vector page against perpendicular dimensions on page one."""
+    if len(document) != 2 or len(geometry or []) != 1:
+        return None
+    page = document[1]
+    paths = page.get_drawings()
+    if sum(len(path["items"]) for path in paths) > 5000:
+        return None
+    lines = [LineString([(x, page.rect.height - y) for x, y in line.coords])
+             for path in paths if path.get("type") in ("s", "fs") for line in _drawing_segments(path)]
+    if not lines:
+        return None
+    faces, incomplete, _ = _polygonize_segments(lines, 1e-5)
+    if incomplete or len(faces) != 1:
+        return None
+    stored = Polygon(geometry[0]["outer"], geometry[0].get("holes", []))
+    if not stored.is_valid or not faces[0].normalize().equals_exact(stored.normalize(), .000002):
+        return None
+    bounds = faces[0].bounds
+    spans = [(bounds[i+2] - bounds[i]) * POINT_MM for i in (0, 1)]
+    first = document[0]
+    words = first.get_text("words")
+    measurements, _ = reference_page_data(first, words)
+
+    def agrees(value, span):
+        return abs(value - span) <= .02 or (float(value).is_integer() and math.floor(span + .500001) == value)
+
+    for width, height in (spans, spans[::-1]):
+        horizontal = [scale for axis, value, scale in measurements if axis == 0 and agrees(value, width)]
+        vertical = [scale for axis, value, scale in measurements if axis == 1 and agrees(value, height)]
+        if any(math.isclose(x, y, rel_tol=.015) for x in horizontal for y in vertical):
+            return spans, reference_material(words, first.rect.height)
+    return None
+
+
+def refresh_pdf_profiles(job_id):
+    """Only verify BOM components without a matching DXF. Retain unrelated review flags."""
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        if not job or not job.archive_path:
+            return {}
+        archive_path = job.archive_path
+        profiles = {profile_key(name) for name, in db.query(Drawing.source_name).filter_by(
+            job_id=job_id, extension="dxf").filter(Drawing.geometry_fingerprint.isnot(None))}
+        candidates = db.query(Drawing).filter_by(job_id=job_id, extension="pdf", review_confirmed=False)
+        results = {}
+        with zipfile.ZipFile(archive_path) as archive:
+            members = archive.infolist()
+            for drawing in candidates:
+                flags = drawing.review_flags or []
+                if (drawing.archive_index is None or profile_key(drawing.source_name) in profiles
+                        or not drawing.geometry or not drawing.thickness_mm or not drawing.quantity
+                        or drawing.scale_mm_per_unit not in (None, POINT_MM)
+                        or SECTION_STOCK_FLAG in flags or ASSEMBLY_REFERENCE_FLAG in flags
+                        or drawing_exclusion(drawing.source_name, drawing.component_name, flags)
+                        or any(flag.startswith(("Raster-derived", "Info: Full-size vector page")) for flag in flags)):
+                    continue
+                try:
+                    member = members[drawing.archive_index]
+                    if member.file_size > 64 * 1024 * 1024:
+                        continue
+                    with pymupdf.open(stream=archive.read(member), filetype="pdf") as document:
+                        result = _verified_profile_page(document, drawing.geometry)
+                    if result:
+                        results[drawing.id] = (drawing.updated_at, result)
+                except (GEOSException, IndexError, OSError, RuntimeError, ValueError, zipfile.BadZipFile):
+                    logger.warning("Could not verify profile page in %s", drawing.source_name, exc_info=True)
+    count = 0
+    with SessionLocal.begin() as db:
+        for drawing_id, (updated, (spans, material)) in results.items():
+            drawing = db.get(Drawing, drawing_id)
+            if not drawing or drawing.updated_at != updated or drawing.review_confirmed:
+                continue
+            drawing.scale_mm_per_unit = POINT_MM
+            drawing.length_mm, drawing.width_mm = spans
+            if material and (not drawing.material or _stock_sizes(drawing.material) == {(drawing.thickness_mm, "plate")}):
+                drawing.material = material
+            flags = [flag for flag in drawing.review_flags or [] if not flag.startswith((
+                "Page 1 has dense vector artwork", "Multiple closed outlines found", "Scale 1:1 was assumed",
+            ))]
+            flags.append("Info: Full-size vector page matches both overall dimensions on the first page.")
+            drawing.review_flags = flags
+            drawing.status = "review" if blocking_flags(flags) else "processed"
+            count += 1
+        if count:
+            db.query(NestingRun).filter_by(job_id=job_id, status="complete").update({"status": "stale"})
+    return {"verified_pdf_profiles": count}
 
 
 def refresh_dxf_references(job_id, *, drawing_ids=None):
@@ -381,9 +500,6 @@ def refresh_dxf_references(job_id, *, drawing_ids=None):
         for drawing in drawings:
             if drawing_ids is not None and drawing.id not in drawing_ids:
                 continue
-            if monotonic() - started > REFERENCE_SCAN_SECONDS:
-                logger.warning("Reference check stopped after %s seconds for job %s", REFERENCE_SCAN_SECONDS, job_id)
-                break
             if (drawing.extension != "dxf" or not drawing.geometry
                     or SECTION_STOCK_FLAG in (drawing.review_flags or [])
                     or drawing_exclusion(drawing.source_name, drawing.component_name, drawing.review_flags)):
@@ -400,7 +516,11 @@ def refresh_dxf_references(job_id, *, drawing_ids=None):
                 results[drawing.id] = (source, None, None, reason)
                 continue
             assumed = _has_assumed_scale(drawing)
-            if drawing.material and drawing.scale_mm_per_unit is not None and not assumed:
+            # The time budget limits expensive vector analysis only. Every matching
+            # title block still contributes its material specification.
+            measure = ((drawing.scale_mm_per_unit is None or assumed) and len(drawing.geometry) == 1
+                       and monotonic() - started <= REFERENCE_SCAN_SECONDS)
+            if drawing.material and not measure:
                 continue
             try:
                 member = members[pdf.archive_index]
@@ -408,7 +528,6 @@ def refresh_dxf_references(job_id, *, drawing_ids=None):
                     continue
                 materials, scales = set(), set()
                 cache = page_cache.setdefault(pdf.id, {})
-                measure = (drawing.scale_mm_per_unit is None or assumed) and len(drawing.geometry) == 1
                 with pymupdf.open(stream=archive.read(member), filetype="pdf") as document:
                     for page in document:
                         words = page.get_text("words")
@@ -461,7 +580,7 @@ def refresh_dxf_references(job_id, *, drawing_ids=None):
     return dict(counts)
 
 
-def repair_dxf_profiles(job_id, refresh_curves=False):
+def repair_dxf_profiles(job_id, refresh_curves=False, *, drawing_ids=None):
     """Rebuild unconfirmed DXF contours from the retained upload."""
     import shutil
     import stat
@@ -482,6 +601,8 @@ def repair_dxf_profiles(job_id, refresh_curves=False):
             members = archive.infolist()
             path = Path(directory) / "profile.dxf"
             for drawing in drawings:
+                if drawing_ids is not None and drawing.id not in drawing_ids:
+                    continue
                 flags = drawing.review_flags or []
                 has_topology_warning = any(flag.startswith(topology_flags[1:]) for flag in flags)
                 if (drawing.archive_index is None or not drawing.geometry
@@ -504,7 +625,7 @@ def repair_dxf_profiles(job_id, refresh_curves=False):
                 drawing.geometry_fingerprint = extracted["geometry_fingerprint"]
                 drawing.preview_svg = extracted["preview_svg"]
                 drawing.review_flags = [flag for flag in flags if not flag.startswith(topology_flags)] + [
-                    flag for flag in extracted["review_flags"] if not flag.startswith("DXF drawing units")
+                    flag for flag in extracted["review_flags"] if not flag.startswith(("DXF drawing units", ASSUMED_DXF_SCALE_FLAG))
                 ]
                 if drawing.scale_mm_per_unit is not None:
                     length, width = _dimension_from_geometry(drawing.geometry)
@@ -515,7 +636,7 @@ def repair_dxf_profiles(job_id, refresh_curves=False):
             db.query(NestingRun).filter_by(job_id=job_id, status="complete").update(
                 {"status": "stale"}, synchronize_session=False,
             )
-    return {"profiles_rechecked": repaired, **refresh_dxf_references(job_id)}
+    return {"profiles_rechecked": repaired, **refresh_dxf_references(job_id, drawing_ids=drawing_ids)}
 
 
 if __name__ == "__main__":
