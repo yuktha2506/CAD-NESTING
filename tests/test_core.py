@@ -208,6 +208,50 @@ class ExtractionTests(unittest.TestCase):
 
 
 class NestingTests(unittest.TestCase):
+    def test_auto_width_uses_quantity_and_clearance_for_each_thickness(self):
+        config = NestingConfig(all_groups=True, rotations=[0], free_rotation=False, spacing_mm=5, spacing_by_thickness=False)
+        self.assertEqual(config.sheet_length_mm, 6300)
+        self.assertIsNone(config.sheet_width_mm)
+        records = []
+        # Each part spans the length. Even the small 5 mm gap between two
+        # 750 mm strips prevents a fit on 1500 mm stock.
+        for thickness, height, quantity in [(3, 750, 1), (5, 750, 2), (6, 630, 3), (10, 600, 4)]:
+            outline = [[0, 0], [6300, 0], [6300, height], [0, height], [0, 0]]
+            record = self._record(str(thickness), [{"outer": outline}], quantity)
+            record["thickness_mm"] = thickness
+            records.append(record)
+        with patch("app.main.os.cpu_count", return_value=1):
+            layouts, excluded, summary = _nest_by_material_group(records, config.model_dump())
+        self.assertFalse(excluded)
+        self.assertEqual((summary["sheet_count"], summary["placed_count"]), (4, 10))
+        self.assertEqual([(s["thickness_mm"], s["sheet_width_mm"], s["placed_count"]) for s in layouts],
+                         [(3, 1500, 1), (5, 1800, 2), (6, 2000, 3), (10, 2500, 4)])
+        self.assertEqual(summary["total_area_mm2"], 6300 * (1500 + 1800 + 2000 + 2500))
+        validate_layout(layouts, 5)
+
+    def test_auto_width_uses_extra_stock_only_if_needed_and_respects_fixed_width(self):
+        geometry = [{"outer": [[0, 0], [6200, 0], [6200, 1050], [0, 1050], [0, 0]]}]
+        records = [self._record("strip", geometry, 3)]
+        config = NestingConfig(material="Steel", thickness_mm=3, rotations=[0], free_rotation=False,
+                               spacing_mm=5, spacing_by_thickness=False, kerf_mm=1, sheet_margin_mm=2)
+        for width, expected in [(None, [1500, 2500]), (1800, [1800, 1800, 1800])]:
+            with self.subTest(width=width):
+                layouts, excluded, summary = _nest_by_material_group(
+                    records, {**config.model_dump(), "sheet_width_mm": width})
+                self.assertFalse(excluded)
+                self.assertEqual(summary["placed_count"], 3)
+                self.assertEqual(sorted(s["sheet_width_mm"] for s in layouts), expected)
+                validate_layout(layouts, 5, 1, 2)
+
+    def test_auto_width_never_drops_a_wide_component_to_save_stock(self):
+        geometry = [{"outer": [[0, 0], [4000, 0], [4000, 1998], [0, 1998], [0, 0]]}]
+        config = NestingConfig(material="Steel", thickness_mm=3, rotations=[0], free_rotation=False,
+                               sheet_margin_mm=1, kerf_mm=1)
+        layouts, excluded, _ = _nest_by_material_group([self._record("wide", geometry)], config.model_dump())
+        self.assertFalse(excluded)
+        self.assertEqual([s["sheet_width_mm"] for s in layouts], [2500])
+        validate_layout(layouts, 5, 1, 1)
+
     def test_stock_sizes_can_be_mixed_when_components_fit_different_sheets(self):
         records = [self._record(name, [{"outer": [[0, 0], [x, 0], [x, y], [0, y], [0, 0]]}])
                    for name, x, y in (("Strip", 90, 30), ("Plate", 50, 50))]
@@ -300,7 +344,7 @@ class NestingTests(unittest.TestCase):
                 db.add(Drawing(id=drawing_id, job_id="job", source_name=f"{drawing_id}.dxf", extension="dxf",
                                status="review", geometry=square, thickness_mm=6, quantity=2, review_flags=flags))
         with session() as db:
-            config = NestingConfig(sheet_length_mm=20, sheet_width_mm=10, spacing_mm=0,
+            config = NestingConfig(sheet_length_mm=20, sheet_width_mm=10, spacing_mm=0, spacing_by_thickness=False,
                                    planning_preview=True, preview_dxf_scale=1)
             result = create_nesting("job", config, db)
             self.assertEqual(result["status"], "preview")
@@ -322,7 +366,7 @@ class NestingTests(unittest.TestCase):
                                status="processed", geometry=square, scale_mm_per_unit=1,
                                material="Steel", thickness_mm=6, quantity=2))
         with session() as db:
-            config = NestingConfig(sheet_length_mm=20, sheet_width_mm=10, spacing_mm=0, all_groups=True)
+            config = NestingConfig(sheet_length_mm=20, sheet_width_mm=10, spacing_mm=0, spacing_by_thickness=False, all_groups=True)
             result = create_nesting("job", config, db)
         self.assertEqual(result["summary"]["sheet_count"], 1)
         self.assertEqual(result["summary"]["placed_count"], 2)
@@ -430,6 +474,90 @@ class NestingTests(unittest.TestCase):
         self.assertTrue(set(range(360)).issubset(primary + extra))
         primary, extra = free_rotation_angles(shape, [30], 7)
         self.assertTrue(set(range(0, 360, 7)).issubset(primary + extra))
+
+    def test_prefer_a_straight_row_for_minor_gains_but_keep_useful_rotations(self):
+        from shapely.geometry import box
+        from app.nesting import _layout_score
+
+        shape = box(0, 0, 10, 10)
+        # The background plate defines the height. Compare different amounts
+        # of overhang for a square placed alongside it.
+        from shapely import affinity
+        diagonal = affinity.rotate(shape, 45, origin=(0, 0))
+        diagonal = affinity.translate(diagonal, -diagonal.bounds[0], 0)
+        parts = [("plate", {}, None, 1, {0: box(0, 0, 100, 50)}, []),
+                 ("tab", {}, None, 1, {0: shape, 45: diagonal}, [])]
+
+        def score(angle, x):
+            return _layout_score([[(0, 0, 0, 0), (1, angle, x, 0)]], parts)
+
+        self.assertLess(score(0, 110), score(45, 105))
+        self.assertLess(score(45, 105), score(0, 130))
+
+    def test_one_sheet_still_uses_the_window_instead_of_an_extra_row(self):
+        frame = [{"outer": [[0, 0], [120, 0], [120, 80], [0, 80], [0, 0]],
+                  "holes": [[[20, 15], [100, 15], [100, 65], [20, 65], [20, 15]]]}]
+        tab = [{"outer": [[0, 0], [34, 0], [34, 40], [0, 40], [0, 0]]}]
+        records = [self._record("frame", frame), self._record("tab", tab, 2)]
+        layouts, excluded, summary = nest_parts(records, dict(
+            sheet_length_mm=135, sheet_width_mm=160, material="Steel", thickness_mm=3,
+            rotations=[0], free_rotation=False, spacing_mm=2, kerf_mm=1, sheet_margin_mm=1))
+        self.assertFalse(excluded)
+        self.assertEqual((summary["sheet_count"], summary["placed_count"]), (1, 3))
+        validate_layout(layouts, 2, 1, 1)
+        items = layouts[0]["parts"]
+        window = Polygon(next(p for p in items if p["drawing_id"] == "frame")["geometry"][0]["holes"][0])
+        for item in items:
+            self.assertEqual(item["rotation"], 0)
+            if item["drawing_id"] == "tab":
+                self.assertTrue(window.contains(Polygon(item["geometry"][0]["outer"])))
+
+    def test_free_rotation_reuses_open_notch_even_with_plenty_of_stock(self):
+        bracket = [{"outer": [[0, 0], [110, 0], [110, 24], [30, 24], [30, 85], [0, 85], [0, 0]]}]
+        insert = [{"outer": [[0, 0], [48, 0], [48, 68], [0, 68], [0, 0]]}]
+        layouts, excluded, summary = nest_parts(
+            [self._record("bracket", bracket), self._record("insert", insert)],
+            dict(sheet_length_mm=3000, sheet_width_mm=1500, material="Steel", thickness_mm=3,
+                 free_rotation=True, spacing_mm=4))
+        self.assertFalse(excluded)
+        self.assertEqual((summary["sheet_count"], summary["placed_count"]), (1, 2))
+        validate_layout(layouts, 4)
+        for item in layouts[0]["parts"]:
+            right, top = Polygon(item["geometry"][0]["outer"]).bounds[2:]
+            self.assertLessEqual(right, 110.000001)
+            self.assertLessEqual(top, 85.000001)
+
+    def test_horizontal_rows_keep_long_edges_and_small_copies_together(self):
+        def rectangle(name, w, h, quantity):
+            return self._record(name, [{"outer": [[0, 0], [w, 0], [w, h], [0, h], [0, 0]]}], quantity)
+
+        records = [rectangle("panel", 30, 60, 2), rectangle("tab", 20, 10, 5)]
+        layouts, excluded, _ = nest_parts(records, dict(
+            sheet_length_mm=150, sheet_width_mm=120, material="Steel", thickness_mm=3,
+            free_rotation=True, spacing_mm=3, kerf_mm=1, sheet_margin_mm=2))
+        self.assertFalse(excluded)
+        self.assertEqual(len(layouts), 1)
+        panels, tabs = layouts[0]["parts"][:2], layouts[0]["parts"][2:]
+        self.assertEqual([p["rotation"] % 180 for p in panels], [90, 90])
+        self.assertEqual([p["x_mm"] for p in panels], [2.5, 66.5])
+        self.assertEqual([p["y_mm"] for p in tabs], [36.5] * 5)
+        self.assertEqual([p["x_mm"] for p in tabs], [2.5 + 24 * i for i in range(5)])
+        validate_layout(layouts, 3, 1, 2)
+
+    def test_ten_tapered_parts_alternate_along_one_baseline(self):
+        taper = [{"outer": [[0, 0], [100, 0], [80, 80], [20, 80], [0, 0]]}]
+        config = dict(sheet_length_mm=854, sheet_width_mm=86, sheet_margin_mm=2,
+                      spacing_mm=2, kerf_mm=1, material="Steel", thickness_mm=3,
+                      rotations=[0, 180], free_rotation=True)
+        layouts, excluded, summary = nest_parts([self._record("taper", taper, 10)], config)
+        self.assertFalse(excluded)
+        self.assertEqual((summary["sheet_count"], summary["placed_count"]), (1, 10))
+        row = sorted(layouts[0]["parts"], key=lambda part: part["x_mm"])
+        self.assertEqual(len({round(p["y_mm"], 6) for p in row}), 1)
+        for left, right in zip(row, row[1:]):
+            self.assertEqual(abs(left["rotation"] - right["rotation"]), 180)
+            self.assertLess(right["x_mm"] - left["x_mm"], 84)
+        validate_layout(layouts, 2, 1, 2)
 
     def test_same_sheet_gap_search_turns_strip_into_open_notch(self):
         from time import monotonic
@@ -596,7 +724,7 @@ class NestingTests(unittest.TestCase):
                              ["01 - 3 mm", "02 - 3 mm"])
             for index, quantity in enumerate((2, 1), start=1):
                 sheet = ElementTree.fromstring(workbook.read(f"xl/worksheets/sheet{index}.xml"))
-                self.assertEqual(sheet.find(".//s:c[@r='E9']/s:v", spreadsheet).text, str(quantity))
+                self.assertEqual(sheet.find(".//s:c[@r='F9']/s:v", spreadsheet).text, str(quantity))
                 self.assertEqual(sheet.find(".//s:c[@r='D9']/s:v", spreadsheet).text, "3")
                 images = ElementTree.fromstring(workbook.read(f"xl/drawings/drawing{index}.xml"))
                 self.assertEqual(len(images.findall(".//xdr:pic", drawing)), 2)
@@ -888,3 +1016,90 @@ class RevisionTests(unittest.TestCase):
         result = _superseded_revisions(items)
         self.assertEqual(set(result), {"0", "1", "5"})
         self.assertIn("REV-10", result["0"]["reason"] if False else result["1"]["reason"])
+
+
+class SpacingByThicknessTests(unittest.TestCase):
+    def test_spacing_follows_plate_thickness(self):
+        from app.nesting import spacing_for_thickness
+        cases = {3: 8, 5: 8, 5.5: 8, 6: 10, 10: 10, 15: 10, 16: 15, 20: 15, 25: 15, 30: 5, 50: 5}
+        for thickness, expected in cases.items():
+            with self.subTest(thickness=thickness):
+                self.assertEqual(spacing_for_thickness(thickness, 5), expected)
+        self.assertEqual(spacing_for_thickness(15.5, 5), 15)   # between the 6-15 and 16-25 ranges: stay safe
+        self.assertEqual(spacing_for_thickness(None, 5), 5)
+
+    def test_nesting_uses_thickness_spacing_and_validates_it(self):
+        from app.nesting import nest_parts, validate_layout
+        square = [{"outer": [[0, 0], [20, 0], [20, 20], [0, 20]], "holes": []}]
+        for thickness, spacing in ((3, 8), (10, 10), (20, 15)):
+            with self.subTest(thickness=thickness):
+                record = {"id": "a", "part_number": "A", "geometry": square, "scale_mm_per_unit": 1, "material": "Steel",
+                          "thickness_mm": thickness, "quantity": 3, "status": "processed", "review_flags": []}
+                config = {"sheet_length_mm": 400, "sheet_width_mm": 60, "spacing_mm": 1, "spacing_by_thickness": True,
+                          "rotations": [0], "free_rotation": False, "material": "Steel", "thickness_mm": thickness,
+                          "compact_blocks": False}
+                layouts, _, _ = nest_parts([record], config)
+                layout = layouts[0]
+                self.assertEqual(layout["part_clearance_mm"], spacing)
+                validate_layout(layouts, 1, 0, 0, True)
+                boxes = sorted(((min(x for x, _ in poly["outer"]), max(x for x, _ in poly["outer"]),
+                                 min(y for _, y in poly["outer"]), max(y for _, y in poly["outer"]))
+                                for part in layout["parts"] for poly in part["geometry"]))
+                for first, second in zip(boxes, boxes[1:]):
+                    gap = max(second[0] - first[1], second[2] - first[3], first[2] - second[3])
+                    self.assertGreaterEqual(gap, spacing - 1e-6)
+                # a layout with only the old 1 mm clearance must now be rejected
+                if len(boxes) > 1:
+                    with self.assertRaises(NestingError):
+                        self._squeeze(layout, spacing)
+
+    def _squeeze(self, layout, spacing):
+        from app.nesting import validate_layout
+        parts = [dict(item) for item in layout["parts"]]
+        shift = spacing - 1
+        parts[1] = {**parts[1], "geometry": [{**poly, "outer": [[x - shift, y] for x, y in poly["outer"]]}
+                                            for poly in parts[1]["geometry"]]}
+        validate_layout([{**layout, "parts": parts}], 1, 0, 0, True)
+
+
+class StraightRepackTests(unittest.TestCase):
+    def test_blocky_parts_end_in_a_valid_block_no_larger_than_before(self):
+        from app.nesting import nest_parts, validate_layout
+        sizes = [(300, 120, 6), (300, 120, 6), (140, 90, 8), (500, 60, 3), (200, 200, 4), (95, 95, 10)]
+        records = [{"id": f"r{k}", "part_number": f"R{k}", "geometry": [{"outer": [[0, 0], [w, 0], [w, h], [0, h]],
+                    "holes": []}], "scale_mm_per_unit": 1, "material": "Steel", "thickness_mm": 6, "quantity": q,
+                    "status": "processed", "review_flags": []} for k, (w, h, q) in enumerate(sizes)]
+        base = {"sheet_length_mm": 2000, "sheet_width_mm": 600, "spacing_mm": 10, "sheet_margin_mm": 10,
+                "rotations": [0, 90, 180, 270], "free_rotation": False, "material": "Steel", "thickness_mm": 6,
+                "compact_blocks": False}
+        layouts, excluded, _ = nest_parts(records, base)
+        self.assertFalse(excluded)
+        self.assertEqual(sum(layout["placed_count"] for layout in layouts), sum(q for *_, q in sizes))
+        validate_layout(layouts, 10, 0, 10)
+
+
+class SquareContainerSearchTests(unittest.TestCase):
+    def test_a_long_thin_block_is_offered_squarer_containers_that_cost_less(self):
+        from app.nesting import _block_cost, _square_containers
+        right, top, area = 3774., 654., 1.61e6
+        cost = _block_cost(right, top)
+        containers = list(_square_containers(right, top, area, 6300, 1800, cost))
+        self.assertTrue(containers)
+        for w, h in containers[:3]:
+            self.assertLess(max(w, h) / min(w, h), 1.5)
+            self.assertLess(_block_cost(w, h), cost)
+            self.assertGreaterEqual(w * h, area * 1.02)
+
+
+class RequiredSizeTests(unittest.TestCase):
+    def test_required_box_follows_the_current_part_positions(self):
+        from app.nesting import refresh_required_size
+        ring = [[100, 50], [400, 50], [400, 300], [100, 300]]
+        layout = {"sheet_length_mm": 6300, "sheet_width_mm": 1800, "sheet_margin_mm": 10, "kerf_mm": 0,
+                  "geometry_tolerance_mm": 0, "required_length_mm": 20, "required_width_mm": 20,   # stale values
+                  "parts": [{"geometry": [{"outer": ring, "holes": []}]}]}
+        refresh_required_size(layout)
+        self.assertEqual((layout["required_length_mm"], layout["required_width_mm"]), (410, 310))
+        layout["parts"][0]["geometry"][0]["outer"] = [[x + 9000, y] for x, y in ring]   # beyond the sheet: capped
+        refresh_required_size(layout)
+        self.assertEqual(layout["required_length_mm"], 6300)
