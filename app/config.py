@@ -16,7 +16,7 @@ DRAWING_TIMEOUT_SECONDS = max(1, int(os.getenv("DRAWING_TIMEOUT_SECONDS", "45"))
 SQUARE_REFINE_SECONDS = max(0, int(os.getenv("SQUARE_REFINE_SECONDS", "45")))
 # Seconds spent making each finished nest neat (axis-aligned rows, flush edges), and the extra stock area
 # (as a fraction of the occupied block) a neater layout may use compared with the densest one found.
-TIDY_SECONDS = max(0, int(os.getenv("TIDY_SECONDS", "45")))
+TIDY_SECONDS = max(0, int(os.getenv("TIDY_SECONDS", "25")))
 TIDY_AREA_TOLERANCE = max(0.0, float(os.getenv("TIDY_AREA_TOLERANCE", "0.08")))
 DRAWING_WORKERS = max(1, min(8, int(os.getenv("DRAWING_WORKERS", str(min(4, os.cpu_count() or 1))))))
 
