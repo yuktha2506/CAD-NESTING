@@ -8,12 +8,18 @@ unless the part stays inside the sheet and keeps the required clearance from eve
 from math import hypot
 from time import monotonic
 
-from shapely import affinity
+import numpy as _np
+import shapely as _shapely
 from shapely.geometry import box
 
 STEP = 12.0        # coarse scan step in mm
 TOLERANCE = 0.25   # bisection precision in mm
 MAX_ROUNDS = 6
+
+
+def _translate(shape, x, y):
+    offset = _np.array((x, y), dtype=float)
+    return _shapely.transform(shape, lambda coords: coords + offset)
 
 
 def _clear(shape, bounds, others, clearance):
@@ -40,10 +46,19 @@ def _slide(base, start, axis, others, clearance, length, width, deadline):
     current = x if axis == 0 else y
     if current <= TOLERANCE:
         return current
+    # Only parts whose box meets the area the part sweeps through can ever block it.
+    bx0, by0, bx1, by1 = base.bounds
+    reach = clearance + 1e-6
+    if axis == 0:
+        sweep = (bx0 - reach, y + by0 - reach, current + bx1 + reach, y + by1 + reach)
+    else:
+        sweep = (x + bx0 - reach, by0 - reach, x + bx1 + reach, current + by1 + reach)
+    others = [o for o in others if not (o[1][0] > sweep[2] or o[1][2] < sweep[0]
+                                        or o[1][1] > sweep[3] or o[1][3] < sweep[1])]
 
     def test(value):
         px, py = (value, y) if axis == 0 else (x, value)
-        shape = affinity.translate(base, xoff=px, yoff=py)
+        shape = _translate(base, px, py)
         b = shape.bounds
         if b[0] < -1e-7 or b[1] < -1e-7 or b[2] > length + 1e-7 or b[3] > width + 1e-7:
             return False
@@ -76,7 +91,7 @@ def tidy_sheet(placements, parts, clearance, length, width, deadline):
     items = [list(p) for p in placements]
     shapes = []
     for i, angle, x, y in items:
-        shapes.append(affinity.translate(parts[i][4][angle], xoff=x, yoff=y))
+        shapes.append(_translate(parts[i][4][angle], x, y))
     for _ in range(MAX_ROUNDS):
         moved = 0.0
         order = sorted(range(len(items)), key=lambda k: (shapes[k].bounds[0] + shapes[k].bounds[1] * .6))
@@ -91,7 +106,7 @@ def tidy_sheet(placements, parts, clearance, length, width, deadline):
                 gain = (x if axis == 0 else y) - new
                 if gain > 1e-6:
                     items[k][2 + axis] = new
-                    shapes[k] = affinity.translate(base, xoff=items[k][2], yoff=items[k][3])
+                    shapes[k] = _translate(base, items[k][2], items[k][3])
                     moved += gain
         if moved < 1.0:
             break
